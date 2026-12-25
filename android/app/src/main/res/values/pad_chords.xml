@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pad_chords">Two-button combinations</string>
+    <string name="pad_chord_connect">Connect the controller you want to configure.</string>
+    <string name="pad_chord_choose_device">Choose a controller</string>
+    <string name="pad_chord_ambiguous_device">Android identifies these controllers the same way. Disconnect the other matching controller to edit this profile.</string>
+    <string name="pad_chord_help">Press both buttons together to use the combination. Each button still works on its own. Changes apply when the game restarts.</string>
+    <string name="pad_chord_use_default">Use general profile</string>
+    <string name="pad_chord_edit_targets">Edit virtual buttons</string>
+    <string name="pad_chord_add">Add combination</string>
+    <string name="pad_chord_press_first">Press and release the first digital button on this controller.</string>
+    <string name="pad_chord_press_second">Press and release a different digital button on this controller.</string>
+    <string name="pad_chord_conflict">Choose two different buttons that are free in this profile.</string>
+    <string name="pad_chord_choose_targets">Choose one or two virtual buttons</string>
+</resources>

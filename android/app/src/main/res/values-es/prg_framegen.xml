@@ -1,0 +1,6 @@
+<resources>
+    <string name="prg_fg_lsfg" formatted="false">LSFG tradicional</string>
+    <string name="prg_fg_choose" formatted="false">Elige el motor antes de iniciar el juego. LSFG usa tu Lossless.dll y conserva tus ajustes.</string>
+    <string name="prg_fg_native_help" formatted="false">Usa el movimiento y la profundidad del juego. Al elegirlo se fijan 30 FPS y se activa DUET para P26-720 o P26-1080. ×2 fijo, Rendimiento, flujo al 50%. Reinicia el juego al cambiar de motor.</string>
+    <string name="prg_fg_live" formatted="false">Para cambiar de motor, cierra el juego y abre Rendimiento → Generación de fotogramas.</string>
+</resources>

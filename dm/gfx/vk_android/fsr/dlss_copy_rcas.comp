@@ -1,0 +1,98 @@
+#version 450
+// Fused HDR-safe RCAS + direct storage-write scaling copy for FSR4 -> B10G11R11_UFLOAT_PACK32
+// (vka_dlss.c vka_dlss_scale_alpha_direct, DM_VK_FSR4_SHARP live 0..100).
+// Uses a 10x10 workgroup shared-memory tile (64 centers + 32 edge halo texels, no corners)
+// to cut logical texture fetches and tonemap reciprocals from 320 to 96 per 8x8 tile (-70%)
+// with bit-identical HDR-safe RCAS output across all modes (0, 1, 2) and borders.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D tex;   // linear sampler
+layout(set = 0, binding = 4) uniform writeonly image2D dst;
+layout(push_constant) uniform P {
+    vec2 base, scale, rcp;
+    ivec2 size;
+    ivec2 dst_off;
+    float sharp;
+    int mode;   // 0 = direct/general scale, 1 = 5:4 area (1920x1080->1536x864), 2 = 3:2 area (1920x1080->1280x720)
+} pc;
+
+const float RCAS_LIMIT = 0.25 - 1.0 / 16.0;
+const float TINY = 1.0 / 1048576.0;
+
+shared vec3 tile_tm[10][10];
+
+float rmax3(float a, float b, float c) { return max(a, max(b, c)); }
+
+vec3 sample_lin(ivec2 q) {
+    q = clamp(q, ivec2(0), pc.size - ivec2(1));
+    vec2 center;
+    if (pc.mode == 1) {
+        ivec2 phase = q & ivec2(3);
+        vec2 w = vec2(phase + 1) * 0.2;
+        center = vec2(q + (q >> ivec2(2))) + 0.5 + w;
+    } else if (pc.mode == 2) {
+        ivec2 phase = q & ivec2(1);
+        vec2 w = vec2(phase + 1) * (1.0 / 3.0);
+        center = vec2(q + (q >> ivec2(1))) + 0.5 + w;
+    } else {
+        center = pc.base + (vec2(q) + 0.5) * pc.scale;
+    }
+    vec3 c = textureLod(tex, center * pc.rcp, 0.0).rgb;
+    c = clamp(c, vec3(0.0), vec3(64512.0));
+    bvec3 bad = isnan(c);
+    return mix(c, vec3(0.0), bad);
+}
+
+vec3 to_tm(vec3 c) {
+    float mx = rmax3(c.r, c.g, c.b);
+    return c * (1.0 / (1.0 + mx));
+}
+
+void main() {
+    uvec2 lid = gl_LocalInvocationID.xy;
+    ivec2 base = ivec2(gl_WorkGroupID.xy * 8u);
+    ivec2 p = base + ivec2(lid);
+
+    vec3 e_lin = sample_lin(p);
+    float e_mx = rmax3(e_lin.r, e_lin.g, e_lin.b);
+    float center_hr = 1.0 / (1.0 + e_mx);
+    vec3 e = e_lin * center_hr;
+    tile_tm[lid.y + 1u][lid.x + 1u] = e;
+
+    uint tid = gl_LocalInvocationIndex;
+    if (tid < 32u) {
+        uint edge = tid >> 3;
+        uint k = tid & 7u;
+        ivec2 h_off;
+        uvec2 t_pos;
+        if (edge == 0u)      { h_off = ivec2(int(k), -1); t_pos = uvec2(k + 1u, 0u); }
+        else if (edge == 1u) { h_off = ivec2(int(k),  8); t_pos = uvec2(k + 1u, 9u); }
+        else if (edge == 2u) { h_off = ivec2(-1, int(k)); t_pos = uvec2(0u, k + 1u); }
+        else                 { h_off = ivec2( 8, int(k)); t_pos = uvec2(9u, k + 1u); }
+        tile_tm[t_pos.y][t_pos.x] = to_tm(sample_lin(base + h_off));
+    }
+    barrier();
+
+    if (any(greaterThanEqual(p, pc.size))) return;
+
+    vec3 b = tile_tm[lid.y     ][lid.x + 1u];
+    vec3 d = tile_tm[lid.y + 1u][lid.x     ];
+    vec3 f = tile_tm[lid.y + 1u][lid.x + 2u];
+    vec3 h = tile_tm[lid.y + 2u][lid.x + 1u];
+
+    vec3 mn4 = min(min(b, d), min(f, h));
+    vec3 mx4 = max(max(b, d), max(f, h));
+    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(TINY));
+    vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, vec3(-TINY));
+    vec3 lobe3 = max(-hitMin, hitMax);
+    float lobe = max(-RCAS_LIMIT, min(rmax3(lobe3.r, lobe3.g, lobe3.b), 0.0)) * pc.sharp;
+    vec3 c = (lobe * (b + d + h + f) + e) / (4.0 * lobe + 1.0);
+    c = clamp(c, vec3(0.0), vec3(1.0));
+
+    float c_hr = 1.0 - rmax3(c.r, c.g, c.b);
+    float hr = max(mix(center_hr, c_hr, min(2.0 * center_hr, 1.0)), 0.5 * center_hr);
+    c = c / max(hr, 1.0 / 65536.0);
+    c = clamp(c, vec3(0.0), vec3(64512.0));
+    bvec3 bad = isnan(c);
+    c = mix(c, vec3(0.0), bad);
+    imageStore(dst, p + pc.dst_off, vec4(c, 1.0));
+}

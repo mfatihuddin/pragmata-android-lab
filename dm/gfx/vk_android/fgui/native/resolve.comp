@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+#version 450
+// Pixel centres, C -> A motion in render pixels. Solve C + motion(C)/2 = midpoint.
+// Reject inconsistent trajectories, clip against both frames and prefer current
+// colour on disocclusion. Stable screen-space pixels include stationary HUD.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D previous;
+layout(binding=1) uniform sampler2D current;
+layout(binding=2,rg16f) readonly uniform image2D velocity;
+layout(binding=3,rgba8) writeonly uniform image2D result;
+layout(binding=4,std430) readonly buffer Decision { float cut; };
+layout(push_constant) uniform Params { ivec2 size; ivec2 render; } pc;
+vec2 motion(vec2 p){
+    ivec2 q=clamp(ivec2(p*vec2(pc.render)),ivec2(0),pc.render-1);
+    return imageLoad(velocity,q).xy/vec2(pc.render);
+}
+float peak(vec3 x){return max(max(x.x,x.y),x.z);}
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,pc.size))) return;
+    vec4 c0=texelFetch(current,p,0);
+    if(cut>0.5){ imageStore(result,p,c0); return; }
+    vec2 uv=(vec2(p)+0.5)/vec2(pc.size);
+    vec2 m=motion(uv);
+    vec2 stepPixels=abs(m*vec2(pc.size));
+    if(max(stepPixels.x,stepPixels.y)<0.35 || any(greaterThan(abs(m),vec2(0.30)))){
+        imageStore(result,p,c0);return;
+    }
+    vec4 a0=texelFetch(previous,p,0);
+    if(peak(abs(a0.rgb-c0.rgb))<=1.1/255.0){imageStore(result,p,c0);return;}
+    vec2 v=motion(uv-0.5*m);
+    vec2 tc=uv-0.5*v, ta=uv+0.5*v;
+    vec2 r=(motion(tc)-v)*vec2(pc.render);
+    vec2 margin=min(min(tc,ta),1.0-max(tc,ta));
+    if(any(lessThan(margin,0.499/vec2(pc.size))) || dot(r,r)>2.25 ||
+       any(greaterThan(abs(v),vec2(0.30)))){
+        imageStore(result,p,c0);return;
+    }
+    vec3 c=textureLod(current,tc,0.0).rgb;
+    vec3 a=textureLod(previous,ta,0.0).rgb;
+    float mismatch=peak(abs(a-c));
+    float blend=1.0-smoothstep(0.06,0.24,mismatch);
+    imageStore(result,p,vec4(mix(c0.rgb,0.5*(a+c),blend),c0.a));
+}

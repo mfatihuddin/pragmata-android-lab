@@ -1,0 +1,341 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// GSR2-Next V3 Pass 2: Temporal Reconstruction + Direct Output (1536x864).
+// Preserves V2 per-channel log2(1+x) HDR space (zero Reinhard-max collapse / FP16 ceiling),
+// adds adaptive spatial kernel sharpness, nearest dilated MV reprojection, tight 2x2
+// disocclusion, fractional-resampling-aware history depth, non-destructive subpixel
+// confidence accumulation, and noise-gated zero-halo perceptual log2 CAS on display output only.
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform highp sampler2D PrevHistoryOutput;
+layout(set = 0, binding = 1) uniform highp sampler2D CurrMeta;
+layout(set = 0, binding = 2) uniform highp sampler2D YCoCgDisocc;
+layout(set = 0, binding = 3) uniform highp sampler2D InputColor;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D HistoryOutput;
+#ifdef GSR2_NEXT_RGBA16F
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D SceneColorOutput;
+#else
+layout(set = 0, binding = 5) uniform writeonly image2D SceneColorOutput;
+#endif
+
+layout(push_constant) uniform P {
+    vec2 renderSize;
+    vec2 outputSize;
+    vec2 renderSizeRcp;
+    vec2 outputSizeRcp;
+    vec2 jitterOffset;
+    vec2 scaleRatio;
+    float minLerpContribution;
+    float reset;
+    int tm;
+    int tap9;
+    float hmin;
+    float motw;
+    float boxtol;
+    float boxmotw;
+    float hscale;
+    float mlo;
+    float mrcp;
+    float hsmov;
+    float afmot;
+    float bsmov;
+    float hcr;
+    float mvnear;
+    uint qflags;
+    float pad3[3];
+} params;
+
+#include "../fsr/dlss_srgb.h"
+
+const float B10G11R11_MAX = 64512.0;
+const float LOG2_MAX = 15.977280;
+const float FP16_SAFE_MAX = 2045.0 / 2048.0;
+
+vec3 rgb_from_ycocg(vec3 c) {
+    return vec3(c.x - c.z + c.y, c.x + c.z, c.x - c.z - c.y);
+}
+
+vec3 ycocg_from_rgb(vec3 c) {
+    return vec3(0.25 * (c.r + 2.0 * c.g + c.b),
+                0.5 * (c.r - c.b),
+                0.25 * (2.0 * c.g - c.r - c.b));
+}
+
+float peak_rgb(vec3 c) {
+    return max(c.r, max(c.g, c.b));
+}
+
+vec3 sanitize_rgb(vec3 c) {
+    bvec3 bad = bvec3(isnan(c.x) || isinf(c.x), isnan(c.y) || isinf(c.y), isnan(c.z) || isinf(c.z));
+    return mix(max(c, vec3(0.0)), vec3(0.0), bad);
+}
+
+vec4 sample_history_5tap(vec2 uv, ivec2 lim_out, out vec4 nbr_y, out float frac_blur, out bool centered) {
+    vec2 hs = params.outputSize;
+    vec2 samplePos = uv * hs;
+    vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - texPos1;
+    vec2 fb = 4.0 * f * (1.0 - f);
+    frac_blur = clamp(max(fb.x, fb.y), 0.0, 1.0);
+    centered = abs(f.x) < 0.01 && abs(f.y) < 0.01;
+    if (centered) {
+        ivec2 p0 = clamp(ivec2(floor(samplePos)), ivec2(0), lim_out);
+        vec4 c2 = texelFetch(PrevHistoryOutput, p0, 0);
+        vec4 cN = texelFetch(PrevHistoryOutput, clamp(p0 + ivec2( 0, -1), ivec2(0), lim_out), 0);
+        vec4 cW = texelFetch(PrevHistoryOutput, clamp(p0 + ivec2(-1,  0), ivec2(0), lim_out), 0);
+        vec4 cE = texelFetch(PrevHistoryOutput, clamp(p0 + ivec2( 1,  0), ivec2(0), lim_out), 0);
+        vec4 cS = texelFetch(PrevHistoryOutput, clamp(p0 + ivec2( 0,  1), ivec2(0), lim_out), 0);
+        nbr_y = vec4(cN.x, cW.x, cE.x, cS.x);
+        frac_blur = 0.0;
+        return vec4(c2.xyz, clamp(c2.w, 0.0, 1.0));
+    }
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1.0e-5));
+
+    vec2 tc0  = (texPos1 - 1.0) * params.outputSizeRcp;
+    vec2 tc12 = (texPos1 + offset12) * params.outputSizeRcp;
+    vec2 tc3  = (texPos1 + 2.0) * params.outputSizeRcp;
+
+    vec4 c0 = textureLod(PrevHistoryOutput, vec2(tc12.x, tc0.y), 0.0);
+    vec4 c1 = textureLod(PrevHistoryOutput, vec2(tc0.x,  tc12.y), 0.0);
+    vec4 c2 = textureLod(PrevHistoryOutput, vec2(tc12.x, tc12.y), 0.0);
+    vec4 c3 = textureLod(PrevHistoryOutput, vec2(tc3.x,  tc12.y), 0.0);
+    vec4 c4 = textureLod(PrevHistoryOutput, vec2(tc12.x, tc3.y), 0.0);
+
+    float wt0 = w12.x * w0.y;
+    float wt1 = w0.x  * w12.y;
+    float wt2 = w12.x * w12.y;
+    float wt3 = w3.x  * w12.y;
+    float wt4 = w12.x * w3.y;
+    float wsum = wt0 + wt1 + wt2 + wt3 + wt4;
+
+    vec3 cr = (c0.xyz * wt0 + c1.xyz * wt1 + c2.xyz * wt2 + c3.xyz * wt3 + c4.xyz * wt4) / max(wsum, 1.0e-5);
+    vec3 mn5 = min(min(c0.xyz, c1.xyz), min(c2.xyz, min(c3.xyz, c4.xyz)));
+    vec3 mx5 = max(max(c0.xyz, c1.xyz), max(c2.xyz, max(c3.xyz, c4.xyz)));
+    vec3 slack = 0.12 * (mx5 - mn5);
+    cr = clamp(cr, mn5 - slack, mx5 + slack);
+    nbr_y = vec4(c0.x, c1.x, c3.x, c4.x);
+    return vec4(cr, clamp(c2.w, 0.0, 1.0));
+}
+
+vec3 clip_aabb(vec3 bmin, vec3 bmax, vec3 center, vec3 hist, out float clip_frac) {
+    vec3 c = clamp(center, bmin, bmax);
+    vec3 dir = hist - c;
+    vec3 inv_d = vec3(
+        abs(dir.x) > 1.0e-6 ? 1.0 / dir.x : 0.0,
+        abs(dir.y) > 1.0e-6 ? 1.0 / dir.y : 0.0,
+        abs(dir.z) > 1.0e-6 ? 1.0 / dir.z : 0.0
+    );
+    vec3 t_lo = (bmin - c) * inv_d;
+    vec3 t_hi = (bmax - c) * inv_d;
+    vec3 t_pos = max(t_lo, t_hi);
+    float t = 1.0;
+    if (abs(dir.x) > 1.0e-6) t = min(t, t_pos.x);
+    if (abs(dir.y) > 1.0e-6) t = min(t, t_pos.y);
+    if (abs(dir.z) > 1.0e-6) t = min(t, t_pos.z);
+    t = clamp(t, 0.0, 1.0);
+    clip_frac = 1.0 - t;
+    return c + dir * t;
+}
+
+void main() {
+    ivec2 lim_in = ivec2(params.renderSize) - 1;
+    ivec2 lim_out = ivec2(params.outputSize) - 1;
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThan(gid, lim_out))) return;
+
+    vec2 jit_uv_off = params.jitterOffset * params.renderSizeRcp;
+    vec2 Hruv = (vec2(gid) + 0.5) * params.outputSizeRcp;
+    vec2 Jitteruv = clamp(Hruv + jit_uv_off, 0.0, 1.0);
+    ivec2 InputPos = clamp(ivec2(Jitteruv * params.renderSize), ivec2(0), lim_in);
+
+    vec2 srcpos = vec2(InputPos) + 0.5 - params.jitterOffset;
+    vec2 srcpos_srcOutputPos = srcpos - Hruv * params.renderSize;
+
+    // Nearest dilated MV (eliminates silhouette MV smearing across foreground/background edges).
+    vec2 Motion = texelFetch(CurrMeta, InputPos, 0).xy;
+    vec2 rawPrevUV = Hruv + Motion;
+    bool oob = any(lessThan(rawPrevUV, vec2(0.0))) || any(greaterThan(rawPrevUV, vec2(1.0)));
+    vec2 PrevUV = clamp(rawPrevUV, 0.0, 1.0);
+
+    vec4 nbr_y;
+    float frac_blur;
+    bool centered;
+    vec4 hist4 = sample_history_5tap(PrevUV, lim_out, nbr_y, frac_blur, centered);
+    vec3 HistoryColor = hist4.xyz;
+    float prev_conf = hist4.w;
+    float mot_px = length(Motion * params.outputSize);
+
+    // Fetch center texel first so disocc_center guides adaptive kernel sharpness (still 9 fetches total).
+    vec4 yv_c = texelFetch(YCoCgDisocc, InputPos, 0);
+    float disocc_center = yv_c.w;
+
+    float ratio2 = params.scaleRatio.x * params.scaleRatio.x;
+    float mot_t = clamp((mot_px - 0.5) / 10.0, 0.0, 1.0);
+    float conv = (params.reset > 0.5 || oob) ? 0.0
+        : clamp(prev_conf * 4.0, 0.0, 1.0) * (1.0 - 0.65 * disocc_center);
+    // Smooth wide spatial filter when unconverged/disoccluded (no 2.2x2.2 clumps), tight subpixel splat when converged.
+    float ksharp = mix(1.3, 2.35, conv);
+
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    float d_min2 = 1.0e10;
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    float bwsum = 0.0;
+    vec3 box_min = vec3(1.0e10);
+    vec3 box_max = vec3(-1.0e10);
+    vec3 cross_min = vec3(1.0e10);
+    vec3 cross_max = vec3(-1.0e10);
+    vec3 log_min_3x3 = vec3(LOG2_MAX);
+    vec3 log_max_3x3 = vec3(0.0);
+    float disocc_2x2 = 0.0;
+    float yc_l = yv_c.x, yc_r = yv_c.x, yc_u = yv_c.x, yc_d = yv_c.x;
+
+    for (int dy = -1; dy <= 1; dy++) {
+        int qy = clamp(InputPos.y + dy, 0, lim_in.y);
+        for (int dx = -1; dx <= 1; dx++) {
+            int qx = clamp(InputPos.x + dx, 0, lim_in.x);
+            vec4 yv = (dx == 0 && dy == 0) ? yv_c : texelFetch(YCoCgDisocc, ivec2(qx, qy), 0);
+            if (dy == 0 && dx == -1) yc_l = yv.x;
+            else if (dy == 0 && dx == 1) yc_r = yv.x;
+            else if (dx == 0 && dy == -1) yc_u = yv.x;
+            else if (dx == 0 && dy == 1) yc_d = yv.x;
+            vec3 slog = clamp(sanitize_rgb(rgb_from_ycocg(yv.xyz)), vec3(0.0), vec3(LOG2_MAX));
+
+            log_min_3x3 = min(log_min_3x3, slog);
+            log_max_3x3 = max(log_max_3x3, slog);
+
+            vec2 d = srcpos_srcOutputPos + vec2(dx, dy);
+            if (abs(d.x) <= 1.0 && abs(d.y) <= 1.0) {
+                disocc_2x2 = max(disocc_2x2, yv.w);
+            }
+
+            float d2 = dot(d, d);
+            d_min2 = min(d_min2, d2);
+            float lw = exp2(-(d2 * ratio2) * ksharp);
+            acc += yv.xyz * lw;
+            wsum += lw;
+
+            float bw = max(1.0 - d2 * 0.45, 0.05);
+            m1 += yv.xyz * bw;
+            m2 += (yv.xyz * yv.xyz) * bw;
+            bwsum += bw;
+
+            box_min = min(box_min, yv.xyz);
+            box_max = max(box_max, yv.xyz);
+            if (dx == 0 || dy == 0) {
+                cross_min = min(cross_min, yv.xyz);
+                cross_max = max(cross_max, yv.xyz);
+            }
+        }
+    }
+
+    vec3 Upsampled = acc / max(wsum, 1.0e-6);
+    m1 /= bwsum;
+    m2 /= bwsum;
+    vec3 sigma = sqrt(max(m2 - m1 * m1, vec3(0.0)));
+    vec3 soft_min = 0.5 * (cross_min + box_min);
+    vec3 soft_max = 0.5 * (cross_max + box_max);
+
+    // True 2D checkerboard/stipple impulse detector (0 extra fetches):
+    // All 4 cardinal neighbors lie strictly on the same side of center (isolated stochastic dither dot/hole),
+    // whereas 1-px armor seams, lines, and structural edges have >=2 neighbors matching center -> dither_w == 0.
+    float d_avg = 0.25 * (yc_l + yc_r + yc_u + yc_d) - yv_c.x;
+    float sgn_c = d_avg >= 0.0 ? 1.0 : -1.0;
+    float d_min4 = min(min((yc_l - yv_c.x) * sgn_c, (yc_r - yv_c.x) * sgn_c),
+                       min((yc_u - yv_c.x) * sgn_c, (yc_d - yv_c.x) * sgn_c));
+    float dither_w = smoothstep(0.06, 0.24, max(d_min4, 0.0)) * smoothstep(0.08, 0.28, sigma.x);
+
+    float disocc = oob ? 1.0 : max(disocc_center, 0.5 * disocc_2x2);
+    float dither_calm = dither_w * (1.0 - disocc) * (1.0 - mot_t);
+    float dyn_t = clamp(max(mot_t, disocc), 0.0, 1.0);
+    float tight_t = smoothstep(0.20, 1.0, dyn_t);
+    vec3 outer_min = mix(box_min, soft_min, tight_t);
+    vec3 outer_max = mix(box_max, soft_max, tight_t);
+    float gamma = mix(2.8, 1.15, mot_t);
+    gamma = mix(gamma, 0.80, disocc) + 0.75 * dither_calm;
+
+    vec3 aabb_min = min(max(outer_min, m1 - gamma * sigma), Upsampled);
+    vec3 aabb_max = max(min(outer_max, m1 + gamma * sigma), Upsampled);
+
+    float clip_frac = 0.0;
+    vec3 clipped_hist = clip_aabb(aabb_min, aabb_max, m1, HistoryColor, clip_frac);
+
+    // Fractional-resampling-aware history depth + strict subpixel hit weighting:
+    // static pixels accumulate up to 32 frames cleanly (suppressing stipple/dither);
+    // fractionally-moving pixels shorten N_max so direct subpixel hits refresh Catmull-Rom blur without stamping off-grid clumps.
+    float d_hr2_min = d_min2 * ratio2;
+    float splat_w = exp2(-d_hr2_min * 4.5);
+    float dither_damp = 1.0 - 0.65 * dither_calm;
+    float shade_t = smoothstep(0.45, 0.80, clip_frac) * dither_damp;
+    float move_blur = clamp(mot_px * 0.4, 0.0, 1.0) * (0.35 + 0.65 * frac_blur);
+    float N_max = mix(32.0, 4.0, move_blur);
+    float cur_w = mix(splat_w, max(splat_w, 0.55), max(disocc, shade_t));
+    float clip_pen = smoothstep(0.45, 0.80, clip_frac) * clamp(dyn_t + step(0.50, clip_frac), 0.0, 1.0) * dither_damp;
+    float eff_conf = (params.reset > 0.5 || oob) ? 0.0 : prev_conf * (1.0 - disocc) * mix(1.0, 0.30, clip_pen);
+    float N = eff_conf * N_max;
+    float resp_t = clamp(max(disocc, max(mot_t * 0.4, shade_t)), 0.0, 1.0);
+    float min_alpha = mix(0.02 * splat_w + 0.006, 0.16, resp_t);
+    float alpha = (params.reset > 0.5 || oob || disocc > 0.95)
+        ? 1.0
+        : clamp(max(cur_w / (N + cur_w), min_alpha), 0.0, 1.0);
+
+    vec3 blended = mix(clipped_hist, Upsampled, alpha);
+    float new_conf = (params.reset > 0.5 || oob)
+        ? (cur_w / N_max)
+        : clamp((N + cur_w) / N_max, 0.0, 1.0) * (1.0 - 0.15 * move_blur);
+
+    vec3 out_log = clamp(sanitize_rgb(rgb_from_ycocg(blended)), log_min_3x3, log_max_3x3);
+    out_log = clamp(out_log, vec3(0.0), vec3(LOG2_MAX));
+    blended = ycocg_from_rgb(out_log);
+
+    imageStore(HistoryOutput, gid, vec4(blended, new_conf));
+
+    if ((params.qflags & 1024u) != 0u) {
+        // Noise-gated zero-halo perceptual log2 CAS applied ONLY to display output (never fed back into HistoryOutput).
+        // Suppressed on stochastic dither (dither_w) so hair dither is never amplified into clumps.
+        float cas_gate = smoothstep(0.08, 0.30, eff_conf) * (1.0 - disocc) * (1.0 - smoothstep(0.18, 0.50, clip_frac)) * (1.0 - 0.85 * dither_w);
+        // The outer Catmull-Rom taps straddle a *cell*, not the reprojected
+        // point. Their offsets jump at integer crossings. Use a fixed radius
+        // around that point only for visible display detail, never for history.
+        if (!centered && cas_gate > 0.0) {
+            nbr_y = vec4(textureLodOffset(PrevHistoryOutput, PrevUV, 0.0, ivec2( 0,-1)).x,
+                         textureLodOffset(PrevHistoryOutput, PrevUV, 0.0, ivec2(-1, 0)).x,
+                         textureLodOffset(PrevHistoryOutput, PrevUV, 0.0, ivec2( 1, 0)).x,
+                         textureLodOffset(PrevHistoryOutput, PrevUV, 0.0, ivec2( 0, 1)).x);
+        }
+        float mn4 = min(min(nbr_y.x, nbr_y.y), min(nbr_y.z, nbr_y.w));
+        float mx4 = max(max(nbr_y.x, nbr_y.y), max(nbr_y.z, nbr_y.w));
+        float e_y = blended.x;
+        float rng = max(mx4, e_y) - min(mn4, e_y);
+        float avg4 = 0.25 * (nbr_y.x + nbr_y.y + nbr_y.z + nbr_y.w);
+        float hp = e_y - avg4;
+        float detail_w = smoothstep(0.11, 0.26, rng) * (1.0 - smoothstep(1.25, 2.8, rng));
+        float y_delta = hp * (0.42 * detail_w * cas_gate);
+        float margin = 0.10 * min(rng, 0.5) * detail_w * cas_gate;
+        float y_sharp = clamp(e_y + y_delta, min(mn4, e_y) - margin, max(mx4, e_y) + margin);
+        vec3 disp_log = clamp(sanitize_rgb(rgb_from_ycocg(vec3(y_sharp, blended.yz))), log_min_3x3, log_max_3x3);
+        disp_log = clamp(disp_log, vec3(0.0), vec3(LOG2_MAX));
+
+        vec3 lin_rgb = clamp(max(exp2(disp_log) - vec3(1.0), vec3(0.0)), vec3(0.0), vec3(B10G11R11_MAX));
+        if ((params.qflags & 2048u) != 0u) lin_rgb = dlss_srgb_enc(lin_rgb);
+        float out_a = (params.qflags & 4096u) != 0u ? 1.0 : textureLod(InputColor, Jitteruv, 0.0).a;
+        imageStore(SceneColorOutput, gid, vec4(lin_rgb, out_a));
+    } else {
+        vec3 lin_rgb = clamp(max(exp2(out_log) - vec3(1.0), vec3(0.0)), vec3(0.0), vec3(B10G11R11_MAX));
+        vec3 tm = lin_rgb / (1.0 + peak_rgb(lin_rgb));
+        float pk = peak_rgb(tm);
+        if (pk > FP16_SAFE_MAX && pk > 0.0) tm *= FP16_SAFE_MAX / pk;
+        imageStore(SceneColorOutput, gid, vec4(clamp(tm, 0.0, FP16_SAFE_MAX), 0.0));
+    }
+}

@@ -1,0 +1,194 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="prg_memory">Texture memory and temperature</string>
+    <string name="prg_reconstruction">Image reconstruction</string>
+    <string name="prg_reconstruction_help">Method used to reconstruct the 3D scene.</string>
+    <string name="prg_gsr2">Snapdragon GSR2</string>
+    <string name="prg_fsr4">FSR 4.1.1 NPU</string>
+    <string name="prg_fsr4_experimental">FSR 4.1.1 NPU (experimental)</string>
+    <string name="prg_npu_power">NPU power profile</string>
+    <string name="prg_npu_power_help">Power profile requested at FSR initialization.</string>
+    <string name="prg_fsr4_graph">FSR 4 NPU graph variant</string>
+    <string name="prg_fsr4_graph_help">Selects the Hexagon HTP v79 model package and internal resolution. Applies on restart.</string>
+    <string-array name="prg_fsr4_graphs">
+        <item>1080p Classic · P21 (reference)</item>
+        <item>1080p Turbo · P26 (faster NPU)</item>
+        <item>720p Performance · P26 (−65 MiB RAM)</item>
+    </string-array>
+    <string name="prg_fsr4_opt">FSR 4 NPU optimizations</string>
+    <string name="prg_fsr4_opt_help">Parallel cache sync (2 threads), NPU bus boost, X0 scratch skip (−20 MiB RAM), and batched barriers. Applies on restart.</string>
+    <string-array name="prg_fsr4_opts">
+        <item>Off (reference)</item>
+        <item>Standard (2-thread CIVAC + Bus MAX + Skip X0 + Batch)</item>
+        <item>Aggressive A/B (Standard + Skip output CIVAC)</item>
+    </string-array>
+    <string name="prg_fsr4_async">FSR 4 async worker</string>
+    <string name="prg_fsr4_async_help">Runs NPU wait/inference on a worker while recording the GPU tail (ASYNC + ASYNC_COPY).</string>
+    <string name="prg_gsr2_quality">GSR2 temporal quality</string>
+    <string name="prg_gsr2_quality_help">Selects GSR2 stability and detail profile.</string>
+    <string-array name="prg_gsr2_qualities">
+        <item>Classic (default)</item>
+        <item>High detail (recommended)</item>
+        <item>Detail fixes only · current motion profile</item>
+        <item>Stability</item>
+    </string-array>
+    <string name="prg_rcas_pre">GSR2 HDR sharpness guard</string>
+    <string name="prg_rcas_pre_help">Limits highlight overshoot when RCAS temporal sharpening is active.</string>
+    <string name="prg_gsr2_fallback_help">Used if FSR 4 falls back to GSR2.</string>
+    <string name="prg_output_profile">Output resolution profile</string>
+    <string name="prg_output_profile_help">Selects 864p (default) or native 720p output (1:1 with P26-720, skips 720p→864p rescaling). Independent of internal 3D scale. Applies on restart.</string>
+    <string-array name="prg_output_profiles">
+        <item>FSR4 NPU 864p · 1536 × 864 (default)</item>
+        <item>FSR4 NPU 720p · 1280 × 720 native (performance)</item>
+    </string-array>
+    <string name="prg_render_resolution">Internal 3D resolution</string>
+    <string name="prg_render_resolution_help">Sets the 3D render size in 864p mode (native 720p uses 640 × 360 with no double scaling). Applies on restart.</string>
+    <string-array name="prg_render_resolutions">
+        <item>Quality · 768 × 432 (100%)</item>
+        <item>Balanced · 704 × 396 (92%)</item>
+        <item>Performance · 640 × 360 (83%)</item>
+    </string-array>
+    <string name="prg_render_resolution_720_help">Options below 640×360 require FSR4 P26-720 (320×180 -75%, 352×198 -70%, 384×216 -64%, 448×252 -51%, 512×288 -36%, 576×324 -19%) and may soften fine details. Output and HUD stay at 720p. Restart to apply.</string>
+    <string-array name="prg_render_resolutions_720">
+        <item>Minimum · 320 × 180</item>
+        <item>Ultralight · 352 × 198</item>
+        <item>Extreme · 384 × 216</item>
+        <item>Turbo · 448 × 252</item>
+        <item>Max FPS · 512 × 288</item>
+        <item>Ultra smooth · 576 × 324</item>
+        <item>Performance · 640 × 360 (default)</item>
+        <item>Balanced · 704 × 396</item>
+        <item>Quality · 768 × 432</item>
+    </string-array>
+    <string name="prg_render_resolution_864_help">Real 3D render size for 864p output. Options below 640×360 (384×216 -64%, 448×252 -51%, 512×288 -36%, 576×324 -19%) as well as High and Ultra require explicit FSR4 P26-1080. Output and HUD stay at 864p. Restart to apply.</string>
+    <string-array name="prg_render_resolutions_864">
+        <item>Extreme · 384 × 216</item>
+        <item>Turbo · 448 × 252</item>
+        <item>Max FPS · 512 × 288</item>
+        <item>Ultra smooth · 576 × 324</item>
+        <item>Performance · 640 × 360 (83%)</item>
+        <item>Balanced · 704 × 396 (92%)</item>
+        <item>Standard · 768 × 432 (100%)</item>
+        <item>High · 832 × 468 (+17%)</item>
+        <item>Ultra · 960 × 540 (+56%)</item>
+    </string-array>
+    <string name="prg_astra_drs">Dynamic resolution (DRS)</string>
+    <string name="prg_astra_drs_help">Scales internal 3D resolution down from your chosen max (up to Quality 768×432 in 720p and Ultra 960×540 in 864p) using proportional jumps to minimize hitches. Balanced floors at 576p/512p; Combat floors at 448×252 for max fluidity in heavy battles. Requires FSR4 P26-720 or P26-1080. Applies on restart.</string>
+    <string-array name="prg_astra_drs_modes">
+        <item>Off (fixed resolution)</item>
+        <item>Balanced (576p / 512p floor)</item>
+        <item>Combat · Max fluidity (448×252 floor)</item>
+    </string-array>
+    <string name="prg_astra_vision_mip">Texture detail</string>
+    <string name="prg_astra_vision_mip_help">Prefers finer mips (−0.5 LOD bias) on repeating trilinear materials. Works with FSR4 and GSR2. Synced with Advanced. Applies on restart.</string>
+    <string-array name="prg_astra_vision_mip_modes">
+        <item>Off (default)</item>
+        <item>On (−0.5 LOD bias)</item>
+    </string-array>
+    <string name="prg_astra_fsr4_sharp">FSR4 sharpness (RCAS)</string>
+    <string name="prg_astra_fsr4_sharp_help">Fused HDR-safe RCAS sharpening in FSR4 output copy (P26-720 and P26-1080, 0 extra passes). Synced with Advanced.</string>
+    <string-array name="prg_astra_fsr4_sharps">
+        <item>Off (0)</item>
+        <item>Light (15)</item>
+        <item>Balanced (25 · default)</item>
+        <item>Crisp (40)</item>
+        <item>Strong (60)</item>
+    </string-array>
+    <string name="prg_re_profile">RE Engine Mobile</string>
+    <string name="prg_re_profile_help">Adjusts RE Engine RenderConfig at boot. Original installs no hooks. Optimized applies engine-equivalent Meshlet, AO and shadow-LOD tuning. Performance adds moderate mobile mesh LOD (0.65×) and 768p shadows. Applies on restart.</string>
+    <string-array name="prg_re_profiles">
+        <item>Original (default)</item>
+        <item>Optimized · Meshlet + AO + shadow LOD</item>
+        <item>Performance · Mobile LOD + 768p shadows</item>
+    </string-array>
+    <string name="prg_presentation">Presentation scaling</string>
+    <string name="prg_presentation_help">Filter used to resize the finished image for the display.</string>
+    <string name="prg_graphics_restart">These settings apply when you restart the game.</string>
+    <string name="prg_margin">Protect recent textures</string>
+    <string name="prg_margin_help">Prioritizes older textures when freeing space within the texture budget.</string>
+    <string name="prg_return">Return empty texture blocks</string>
+    <string name="prg_return_help">Returns empty texture memory blocks under memory pressure.</string>
+    <string name="prg_window">Recent texture window (frames)</string>
+    <string name="prg_window_help">How long recently used textures receive priority. Zero removes the window.</string>
+    <string name="prg_cooldown">Interval between prunes (frames)</string>
+    <string name="prg_cooldown_help">Minimum wait where memory pressure permits. Zero removes the wait.</string>
+    <string name="prg_feedback">Pool usage reset (frames)</string>
+    <string name="prg_feedback_help">How often the texture pool clears its usage marks.</string>
+    <string name="prg_pin">Thermal CPU affinity</string>
+    <string name="prg_pin_help">Adjusts affinity of selected CPU threads when Android reports heat.</string>
+    <string name="prg_spin">Thermal encoder wait</string>
+    <string name="prg_spin_help">Reduces active waiting in the encoder when Android reports heat.</string>
+    <string name="prg_advanced_game">Advanced switches for this game</string>
+    <string name="prg_advanced_global">Global advanced switches</string>
+    <string name="prg_source_used">Effective override from %1$s.</string>
+    <string name="prg_source_replaced">This selection takes priority over %1$s.</string>
+    <string name="prg_external_value">Value: %1$s</string>
+    <string name="prg_automatic">Automatic (%1$s)</string>
+    <string name="prg_presentation_value">%1$s requested · %2$s</string>
+    <string name="prg_restart_other">Reconstruction, NPU power, GSR2 tuning, device scaling, memory and temperature settings apply at restart.</string>
+    <string name="prg_backend_last">Backend observed in the last log</string>
+    <string name="prg_backend_in_game">Backend observed in this session: %1$s</string>
+    <string name="prg_backend_unknown">No confirmation in the recent log</string>
+    <string name="prg_fallback">Fallback to %1$s</string>
+    <string name="prg_fallback_copy">Fallback to copy path</string>
+    <string name="prg_bilinear">Bilinear</string>
+    <string name="prg_nearest">Nearest neighbor</string>
+    <string-array name="prg_power_modes">
+        <item>Low</item>
+        <item>Balanced (recommended)</item>
+        <item>Turbo</item>
+        <item>Burst</item>
+    </string-array>
+    <string name="prg_renderer_experiments">Renderer experiments</string>
+    <string name="prg_gw_overlap">Index GPU texture writes</string>
+    <string name="prg_gw_overlap_help">Skips address ranges that cannot overlap completed GPU writes. Requires the cached sort (enabled by default).</string>
+    <string name="prg_ds_store">Skip read-only depth and stencil stores</string>
+    <string name="prg_ds_store_help">Skips stores only when dynamic rendering proves the plane was read-only.</string>
+    <string name="prg_stencil_uint">Sample stencil as unsigned integers</string>
+    <string name="prg_stencil_uint_help">Uses unsigned sampling when a texture view selects stencil.</string>
+    <string name="prg_memu_gather">Gather indirect mesh arguments</string>
+    <string name="prg_memu_gather_help">Avoids a copy for aligned indirect arguments when the mesh emulation path supports it.</string>
+    <string name="prg_custom_values">Custom environment values</string>
+    <string name="prg_memu_arena_fit">Reuse fitting mesh buffers</string>
+    <string name="prg_memu_arena_fit_help">Prefers a retired buffer large enough for recent mesh workloads. Applies on the next start.</string>
+    <string name="prg_gsr2_hdr_history">GSR2 linear HDR history</string>
+    <string name="prg_gsr2_hdr_history_help">Blends current and historical highlights in linear light. Requires temporal quality corrections and a restart.</string>
+    <string name="prg_gsr2_hcr_edges">GSR2 efficient history filter</string>
+    <string name="prg_gsr2_hcr_edges_help">Uses fewer history samples during motion while preserving the filter and its bounds. Requires temporal quality corrections and a restart.</string>
+    <string name="prg_memu_arena_policy">Adaptive mesh arena sizing</string>
+    <string name="prg_memu_arena_policy_help">Uses 1.5x arena steps and pressure-aware shrink hysteresis to cut reallocations while capping RAM.</string>
+    <string name="prg_memu_slim_primid">Index meshes without PrimitiveId</string>
+    <string name="prg_memu_slim_primid_help">Drops unused PrimitiveId outputs so compatible passes draw indexed instead of expanding every triangle. Applies on restart.</string>
+    <string name="prg_memu_interleaved_v4">Vectorized interleaved mesh VS</string>
+    <string name="prg_memu_interleaved_v4_help">Uses 128-bit arena loads and constant multiply division in non-indexed mesh vertex shaders. Applies on restart.</string>
+    <string name="prg_memu_cs_vec4">Vectorized mesh compute stores</string>
+    <string name="prg_memu_cs_vec4_help">Writes aligned vec4 mesh outputs with 128-bit stores instead of four scalar stores. Applies on restart.</string>
+    <string name="prg_spv_hoist_img_size">Hoist loop image size queries</string>
+    <string name="prg_spv_hoist_img_size_help">Moves invariant storage image size queries out of shader loops into the entry block. Applies on restart.</string>
+    <string name="prg_spv_pq_guard_split">Split persistent-queue loop guards</string>
+    <string name="prg_spv_pq_guard_split_help">Gives each nested loop in persistent-queue culling shaders its own 4096 guard counter so inner loops cannot prematurely exit and stall workers. Applies on restart.</string>
+    <string name="prg_spv_pq_idle_cap">Persistent-queue idle spin limit</string>
+    <string name="prg_spv_pq_idle_cap_help">Exits deadlocked persistent-queue polls after N consecutive zero-work iterations while keeping the full 4096 cap for active work (512 recommended first). Applies on restart.</string>
+    <string name="prg_exec_slots">Command buffer ring slots</string>
+    <string name="prg_exec_slots_help">Number of in-flight submission slots before replay waits on GPU completion (bounded at 16 with safe MEMU arena waits). Applies on restart.</string>
+    <string name="prg_exec_slots_default">8 (Default)</string>
+    <string name="prg_exec_slots_16">16 (Extended)</string>
+    <string name="prg_tex_table_runs">Coalesce contiguous texture descriptor updates</string>
+    <string name="prg_tex_table_runs_help">Merges adjacent changed slots within each bindless descriptor batch while preserving write order and synchronization. Applies on restart.</string>
+    <string name="prg_tex_bands_small">Partial band uploads for smaller textures</string>
+    <string name="prg_tex_bands_small_help">Extends dirty-band uploads to partially modified dense textures down to 128 KiB (requires DM_VK_BANDS=1). Applies on restart.</string>
+    <string name="prg_tex_pool_lifetime">Safe pool texture lifetime on finalization</string>
+    <string name="prg_tex_pool_lifetime_help">Drops only pool-owned serial and level-child references at finalization while keeping active upload and replay holders alive. Applies on restart.</string>
+    <string name="prg_bindless_desc_buf">GPU-timeline bindless descriptor buffers</string>
+    <string name="prg_bindless_desc_buf_help">Uses VK_EXT_descriptor_buffer with in-stream GPU buffer copies for bindless updates. Incompatible with generational descriptor sets. Uses a separate PSO cache. Requires game restart.</string>
+    <string name="prg_pool_set_generations">Generational descriptor sets</string>
+    <string name="prg_pool_set_generations_help">Uses two generational conventional descriptor sets to avoid vkQueueWaitIdle drains without enabling global Descriptor Buffer. Automatically disables global Descriptor Buffer. Requires game restart.</string>
+    <string name="prg_vrs">Selective VRS (2x1)</string>
+    <string name="prg_vrs_help">Applies conservative 2x1 Variable Rate Shading on safe Lit/Post and Bloom/SSR passes while keeping 1x1 on G-buffer, shadows, motion vectors and HUD. Uses a separate PSO cache. Requires game restart.</string>
+    <string name="prg_gsr2_clean_hdr">GSR2 Clean-HDR</string>
+    <string name="prg_gsr2_clean_hdr_help">Eliminates YCoCg/FP16 highlight sparkles and disocclusion trails during motion while preserving valid HDR lights. Applies immediately when GSR2 runs.</string>
+    <string name="prg_gsr2_fused">GSR2 Fused Fast Path</string>
+    <string name="prg_gsr2_fused_help">Fuses FP32 inverse tonemap, sRGB encoding and bilinear alpha into GSR2 upscale, skipping the RCAS pass and one GPU barrier. Requires sharpness 0 (sets sharpness to 0 when enabled). Applies immediately when GSR2 runs.</string>
+    <string name="prg_memu_wave64">Dual-meshlet Wave64 MEMU packing</string>
+    <string name="prg_memu_wave64_help">Packs two 32-lane taskless meshlets into one 64-lane compute workgroup on devices with full 64-lane subgroups, doubling ALU lane utilization with static barrier-convergence proofs and selective Wave32 fallback. Applies on restart.</string>
+</resources>

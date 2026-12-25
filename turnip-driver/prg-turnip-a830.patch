@@ -1,0 +1,3739 @@
+diff --git a/src/compiler/nir/nir_functions.c b/src/compiler/nir/nir_functions.c
+index d5572bd..d9c5e6b 100644
+--- a/src/compiler/nir/nir_functions.c
++++ b/src/compiler/nir/nir_functions.c
+@@ -184,6 +184,23 @@ nir_inline_function_impl(struct nir_builder *b,
+ 
+    bool nest_if = function_ends_in_jump(copy);
+ 
++   if (!nest_if && exec_list_is_singular(&copy->body)) {
++      /* The body is a single block: move its instructions to the cursor.
++       * Going through nir_cf_reinsert() would split the block at the cursor
++       * and stitch it back together, moving every instruction of the block
++       * on both sides of the cursor, which makes inlining many calls into one
++       * block quadratic.
++       */
++      nir_cursor cursor = b->cursor;
++      nir_foreach_instr_safe(instr, nir_start_block(copy)) {
++         nir_instr_remove(instr);
++         nir_instr_insert(cursor, instr);
++         cursor = nir_after_instr(instr);
++      }
++      b->cursor = cursor;
++      return ret_val;
++   }
++
+    /* Pluck the body out of the function and place it here */
+    nir_cf_list body;
+    nir_cf_list_extract(&body, &copy->body);
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index cc3ffde..f0bac0c 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -26,7 +26,10 @@
+ #include "nir_deref.h"
+ 
+ #include "util/bitscan.h"
++#include "util/hash_table.h"
+ #include "util/u_dynarray.h"
++#define XXH_INLINE_ALL
++#include "util/xxhash.h"
+ 
+ static const bool debug = false;
+ 
+@@ -53,6 +56,45 @@ static const bool debug = false;
+  * Removal of dead writes to variables is handled by another pass.
+  */
+ 
++/* Index over the entries of a copy_array, so that looking up a deref does
++ * not need to compare it with every entry.  Only lookups are indexed: an
++ * entry can only contain (or be equal to) a deref if:
++ *
++ *  - its path is not longer than the deref's path, and
++ *  - when both paths have the same length and end with an array deref, they
++ *    have the same root (variable or cast) and the same index (the same SSA
++ *    value or the same constant).
++ *
++ * (see compare_deref_paths()).  Entries whose path ends with an array deref
++ * are chained by a hash of (root, path length, index); the others are kept
++ * in a list and are always compared.  A deref ending with an array deref is
++ * then only compared with the unkeyed entries and its own chain, provided no
++ * keyed entry has a shorter path.
++ *
++ * The index is built on the first lookup in a large array, kept up to date
++ * when entries are appended and dropped when entries are removed (removal
++ * moves entries around).
++ */
++struct copy_index {
++   bool valid;
++
++   /* Hash key -> 1-based position of the last entry with that key */
++   struct hash_table_u64 *chains;
++
++   /* Positions (uint32_t) of the entries without a key, in array order */
++   struct util_dynarray unkeyed;
++
++   /* Shortest path among the keyed entries */
++   unsigned min_keyed_length;
++};
++
++struct copy_array {
++   struct util_dynarray entries;
++
++   /* NULL until a lookup builds it */
++   struct copy_index *index;
++};
++
+ struct copies {
+    struct list_head node;
+ 
+@@ -60,12 +102,12 @@ struct copies {
+    struct hash_table ht;
+ 
+    /* Array of derefs that can't be chased back to a variable */
+-   struct util_dynarray arr;
++   struct copy_array arr;
+ };
+ 
+ struct copies_dynarray {
+    struct list_head node;
+-   struct util_dynarray arr;
++   struct copy_array arr;
+ 
+    /* The copies structure this dynarray was cloned or created for */
+    struct copies *owner;
+@@ -104,6 +146,11 @@ struct copy_entry {
+    struct value src;
+ 
+    nir_deref_and_path dst;
++
++   /* 1-based position of the previous entry with the same copy_index key,
++    * 0 for none.  Only meaningful while the array's index is valid.
++    */
++   uint32_t index_prev;
+ };
+ 
+ struct copy_prop_var_state {
+@@ -325,7 +372,8 @@ get_copies_dynarray(struct copy_prop_var_state *state)
+ {
+    struct copies_dynarray *cp_arr =
+       ralloc(state->mem_ctx, struct copies_dynarray);
+-   util_dynarray_init(&cp_arr->arr, state->mem_ctx);
++   util_dynarray_init(&cp_arr->arr.entries, state->mem_ctx);
++   cp_arr->arr.index = NULL;
+    return cp_arr;
+ }
+ 
+@@ -345,7 +393,7 @@ static void
+ clone_copies_dynarray_from_src(struct copies_dynarray *dst,
+                                struct copies_dynarray *src)
+ {
+-   util_dynarray_append_dynarray(&dst->arr, &src->arr);
++   util_dynarray_append_dynarray(&dst->arr.entries, &src->arr.entries);
+ }
+ 
+ /* Gets copies array from the hash table entry or clones the source array if
+@@ -388,13 +436,13 @@ copies_array_for_var(struct copy_prop_var_state *state,
+    return copies_array;
+ }
+ 
+-static struct util_dynarray *
++static struct copy_array *
+ copies_array_for_deref(struct copy_prop_var_state *state,
+                        struct copies *copies, nir_deref_and_path *deref)
+ {
+    nir_get_deref_path(state->mem_ctx, deref);
+ 
+-   struct util_dynarray *copies_array;
++   struct copy_array *copies_array;
+    if (deref->_path->path[0]->deref_type != nir_deref_type_var) {
+       copies_array = &copies->arr;
+    } else {
+@@ -406,18 +454,122 @@ copies_array_for_deref(struct copy_prop_var_state *state,
+    return copies_array;
+ }
+ 
++/* Arrays with fewer entries are searched without an index */
++#define COPY_INDEX_MIN_ENTRIES 16
++
++/* Computes the copy_index key of a deref path, see struct copy_index.
++ * Returns false if the path has no key.
++ */
++static bool
++copy_index_key(nir_deref_path *path, uint64_t *key, unsigned *length)
++{
++   unsigned n = 0;
++   while (path->path[n] != NULL)
++      n++;
++
++   nir_deref_instr *root = path->path[0];
++   nir_deref_instr *leaf = path->path[n - 1];
++   if (n < 2 || leaf->deref_type != nir_deref_type_array)
++      return false;
++
++   const bool is_const = nir_src_is_const(leaf->arr.index);
++   const struct {
++      const void *root;
++      uint64_t index;
++      uint32_t length;
++      uint32_t is_const;
++   } k = {
++      .root = root->deref_type == nir_deref_type_var ? (const void *)root->var
++                                                     : (const void *)root,
++      .index = is_const ? nir_src_as_uint(leaf->arr.index)
++                        : (uint64_t)(uintptr_t)leaf->arr.index.ssa,
++      .length = n,
++      .is_const = is_const,
++   };
++
++   /* Different keys may hash the same: that only merges their chains, the
++    * entries in a chain are still compared with the deref.
++    */
++   *key = XXH64(&k, sizeof(k), 0);
++   *length = n;
++   return true;
++}
++
++static void
++copy_index_add(struct copy_prop_var_state *state, struct copy_array *array,
++               unsigned pos)
++{
++   struct copy_index *index = array->index;
++   struct copy_entry *entry =
++      util_dynarray_element(&array->entries, struct copy_entry, pos);
++
++   uint64_t key;
++   unsigned length;
++   if (copy_index_key(nir_get_deref_path(state->mem_ctx, &entry->dst),
++                      &key, &length)) {
++      entry->index_prev =
++         (uintptr_t)_mesa_hash_table_u64_search(index->chains, key);
++      _mesa_hash_table_u64_insert(index->chains, key,
++                                  (void *)(uintptr_t)(pos + 1));
++      index->min_keyed_length = MIN2(index->min_keyed_length, length);
++   } else {
++      util_dynarray_append_typed(&index->unkeyed, uint32_t, pos);
++   }
++}
++
++static struct copy_index *
++copy_index_get(struct copy_prop_var_state *state, struct copy_array *array)
++{
++   if (array->index == NULL) {
++      array->index = ralloc(state->mem_ctx, struct copy_index);
++      array->index->valid = false;
++      array->index->chains = _mesa_hash_table_u64_create(state->mem_ctx);
++      util_dynarray_init(&array->index->unkeyed, state->mem_ctx);
++   }
++
++   struct copy_index *index = array->index;
++   if (!index->valid) {
++      _mesa_hash_table_u64_clear(index->chains);
++      util_dynarray_clear(&index->unkeyed);
++      index->min_keyed_length = UINT_MAX;
++
++      unsigned count =
++         util_dynarray_num_elements(&array->entries, struct copy_entry);
++      for (unsigned pos = 0; pos < count; pos++)
++         copy_index_add(state, array, pos);
++
++      index->valid = true;
++   }
++
++   return index;
++}
++
++static void
++copy_index_invalidate(struct copy_array *array)
++{
++   if (array->index)
++      array->index->valid = false;
++}
++
+ static struct copy_entry *
+ copy_entry_create(struct copy_prop_var_state *state,
+                   struct copies *copies, nir_deref_and_path *deref)
+ {
+-   struct util_dynarray *copies_array =
++   struct copy_array *copies_array =
+       copies_array_for_deref(state, copies, deref);
+ 
+    struct copy_entry new_entry = {
+       .dst = *deref,
+    };
+-   util_dynarray_append(copies_array, new_entry);
+-   return util_dynarray_top_ptr(copies_array, struct copy_entry);
++   util_dynarray_append(&copies_array->entries, new_entry);
++
++   if (copies_array->index && copies_array->index->valid) {
++      copy_index_add(state, copies_array,
++                     util_dynarray_num_elements(&copies_array->entries,
++                                                struct copy_entry) - 1);
++   }
++
++   return util_dynarray_top_ptr(&copies_array->entries, struct copy_entry);
+ }
+ 
+ /* Remove copy entry by swapping it with the last element and reducing the
+@@ -426,12 +578,14 @@ copy_entry_create(struct copy_prop_var_state *state,
+  * will not affect the rest of the iteration.
+  */
+ static void
+-copy_entry_remove(struct util_dynarray *copies,
++copy_entry_remove(struct copy_array *copies,
+                   struct copy_entry *entry,
+                   struct copy_entry **relocated_entry)
+ {
+    const struct copy_entry *src =
+-      util_dynarray_pop_ptr(copies, struct copy_entry);
++      util_dynarray_pop_ptr(&copies->entries, struct copy_entry);
++
++   copy_index_invalidate(copies);
+ 
+    /* Because we're removing elements from an array, pointers to those
+     * elements are not stable as we modify the array.
+@@ -454,6 +608,62 @@ is_array_deref_of_vector(const nir_deref_and_path *deref)
+    return glsl_type_is_vector(parent->type);
+ }
+ 
++static void
++lookup_check_entry(struct copy_prop_var_state *state,
++                   struct copy_entry *entries, int pos,
++                   nir_deref_and_path *deref,
++                   nir_deref_compare_result allowed_comparisons,
++                   int *first_equal, int *last_match)
++{
++   nir_deref_compare_result result =
++      nir_compare_derefs_and_paths(state->mem_ctx, &entries[pos].dst, deref);
++   if (!(result & allowed_comparisons))
++      return;
++
++   if (result & nir_derefs_equal_bit) {
++      if (*first_equal < 0 || pos < *first_equal)
++         *first_equal = pos;
++   } else if (pos > *last_match) {
++      *last_match = pos;
++   }
++}
++
++/* Same result as the linear search in lookup_entry_for_deref() (the first
++ * equal entry, otherwise the last matching one), comparing the deref only
++ * with the entries that may contain it.
++ */
++static struct copy_entry *
++lookup_entry_in_index(struct copy_prop_var_state *state,
++                      struct copy_array *copies_array,
++                      struct copy_index *index, uint64_t key,
++                      nir_deref_and_path *deref,
++                      nir_deref_compare_result allowed_comparisons,
++                      bool *equal)
++{
++   struct copy_entry *entries = copies_array->entries.data;
++   int first_equal = -1, last_match = -1;
++
++   util_dynarray_foreach(&index->unkeyed, uint32_t, pos) {
++      lookup_check_entry(state, entries, *pos, deref, allowed_comparisons,
++                         &first_equal, &last_match);
++   }
++
++   for (uint32_t pos1 =
++           (uintptr_t)_mesa_hash_table_u64_search(index->chains, key);
++        pos1 != 0; pos1 = entries[pos1 - 1].index_prev) {
++      lookup_check_entry(state, entries, pos1 - 1, deref, allowed_comparisons,
++                         &first_equal, &last_match);
++   }
++
++   if (first_equal >= 0) {
++      if (equal != NULL)
++         *equal = true;
++      return &entries[first_equal];
++   }
++
++   return last_match >= 0 ? &entries[last_match] : NULL;
++}
++
+ static struct copy_entry *
+ lookup_entry_for_deref(struct copy_prop_var_state *state,
+                        struct copies *copies,
+@@ -461,11 +671,27 @@ lookup_entry_for_deref(struct copy_prop_var_state *state,
+                        nir_deref_compare_result allowed_comparisons,
+                        bool *equal)
+ {
+-   struct util_dynarray *copies_array =
++   struct copy_array *copies_array =
+       copies_array_for_deref(state, copies, deref);
+ 
++   uint64_t key;
++   unsigned length;
++   if (util_dynarray_num_elements(&copies_array->entries, struct copy_entry) >=
++          COPY_INDEX_MIN_ENTRIES &&
++       copy_index_key(deref->_path, &key, &length)) {
++      struct copy_index *index = copy_index_get(state, copies_array);
++
++      /* Keyed entries with a shorter path may contain the deref and are not
++       * in its chain.
++       */
++      if (index->min_keyed_length >= length) {
++         return lookup_entry_in_index(state, copies_array, index, key, deref,
++                                      allowed_comparisons, equal);
++      }
++   }
++
+    struct copy_entry *entry = NULL;
+-   util_dynarray_foreach(copies_array, struct copy_entry, iter) {
++   util_dynarray_foreach(&copies_array->entries, struct copy_entry, iter) {
+       nir_deref_compare_result result =
+          nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
+       if (result & allowed_comparisons) {
+@@ -484,10 +710,10 @@ lookup_entry_for_deref(struct copy_prop_var_state *state,
+ 
+ static void
+ kill_source_aliases_copy_array(struct copy_prop_var_state *state,
+-                               struct util_dynarray *copies_array,
++                               struct copy_array *copies_array,
+                                nir_deref_and_path *deref)
+ {
+-   util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
++   util_dynarray_foreach_reverse(&copies_array->entries, struct copy_entry, iter) {
+       if (iter->src.is_ssa)
+          continue;
+ 
+@@ -500,14 +726,14 @@ kill_source_aliases_copy_array(struct copy_prop_var_state *state,
+ 
+ static void
+ lookup_entry_and_kill_aliases_copy_array(struct copy_prop_var_state *state,
+-                                         struct util_dynarray *copies_array,
++                                         struct copy_array *copies_array,
+                                          nir_deref_and_path *deref,
+                                          unsigned write_mask,
+                                          bool remove_entry,
+                                          struct copy_entry **entry,
+                                          bool *entry_removed)
+ {
+-   util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
++   util_dynarray_foreach_reverse(&copies_array->entries, struct copy_entry, iter) {
+       nir_deref_compare_result comp =
+          nir_compare_derefs_and_paths(state->mem_ctx, &iter->dst, deref);
+ 
+@@ -567,7 +793,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+                                                   remove_entry, &entry,
+                                                   &entry_removed);
+ 
+-         if (copies_array->arr.size == 0) {
++         if (copies_array->arr.entries.size == 0) {
+             _mesa_hash_table_remove(&copies->ht, ht_entry);
+          }
+       }
+@@ -585,13 +811,13 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+        */
+       struct copies_dynarray *cpda =
+          copies_array_for_var(state, copies, write_var);
+-      struct util_dynarray *copies_array = &cpda->arr;
++      struct copy_array *copies_array = &cpda->arr;
+ 
+       lookup_entry_and_kill_aliases_copy_array(state, copies_array, deref,
+                                                write_mask, remove_entry,
+                                                &entry, &entry_removed);
+ 
+-      if (copies_array->size == 0) {
++      if (copies_array->entries.size == 0) {
+          _mesa_hash_table_remove_key(&copies->ht, deref->_path->path[0]->var);
+       }
+ 
+@@ -611,7 +837,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+ 
+             kill_source_aliases_copy_array(state, &other_cpda->arr, deref);
+ 
+-            if (other_cpda->arr.size == 0)
++            if (other_cpda->arr.entries.size == 0)
+                _mesa_hash_table_remove(&copies->ht, ht_entry);
+          }
+       }
+@@ -651,10 +877,10 @@ get_entry_and_kill_aliases(struct copy_prop_var_state *state,
+ }
+ 
+ static void
+-apply_barrier_for_modes_to_dynarr(struct util_dynarray *copies_array,
++apply_barrier_for_modes_to_dynarr(struct copy_array *copies_array,
+                                   nir_variable_mode modes)
+ {
+-   util_dynarray_foreach_reverse(copies_array, struct copy_entry, iter) {
++   util_dynarray_foreach_reverse(&copies_array->entries, struct copy_entry, iter) {
+       if (nir_deref_mode_may_be(iter->dst.instr, modes) ||
+           (!iter->src.is_ssa && nir_deref_mode_may_be(iter->src.deref.instr, modes)))
+          copy_entry_remove(copies_array, iter, NULL);
+@@ -976,17 +1202,17 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
+          struct copies_dynarray *copies_array =
+             get_copies_array_from_ht_entry(state, copies, ht_entry);
+ 
+-         util_dynarray_foreach_reverse(&copies_array->arr, struct copy_entry, entry) {
++         util_dynarray_foreach_reverse(&copies_array->arr.entries, struct copy_entry, entry) {
+             if (nir_deref_mode_may_be(entry->dst.instr, written->modes))
+                copy_entry_remove(&copies_array->arr, entry, NULL);
+          }
+ 
+-         if (copies_array->arr.size == 0) {
++         if (copies_array->arr.entries.size == 0) {
+             _mesa_hash_table_remove(&copies->ht, ht_entry);
+          }
+       }
+ 
+-      util_dynarray_foreach_reverse(&copies->arr, struct copy_entry, entry) {
++      util_dynarray_foreach_reverse(&copies->arr.entries, struct copy_entry, entry) {
+          if (nir_deref_mode_may_be(entry->dst.instr, written->modes))
+             copy_entry_remove(&copies->arr, entry, NULL);
+       }
+@@ -1047,13 +1273,13 @@ dump_copy_entries(struct copies *copies)
+ {
+    hash_table_foreach(&copies->ht, ht_entry) {
+       struct util_dynarray *copies_array =
+-         &((struct copies_dynarray *)ht_entry->data)->arr;
++         &((struct copies_dynarray *)ht_entry->data)->arr.entries;
+ 
+       util_dynarray_foreach(copies_array, struct copy_entry, iter)
+          print_copy_entry(iter);
+    }
+ 
+-   util_dynarray_foreach(&copies->arr, struct copy_entry, iter)
++   util_dynarray_foreach(&copies->arr.entries, struct copy_entry, iter)
+       print_copy_entry(iter);
+ 
+    printf("\n");
+@@ -1470,8 +1696,9 @@ clone_copies(struct copy_prop_var_state *state, struct copies *clones,
+ 
+    _mesa_hash_table_clone_into(&clones->ht, &copies->ht);
+ 
+-   util_dynarray_clear(&clones->arr);
+-   util_dynarray_append_dynarray(&clones->arr, &copies->arr);
++   util_dynarray_clear(&clones->arr.entries);
++   util_dynarray_append_dynarray(&clones->arr.entries, &copies->arr.entries);
++   copy_index_invalidate(&clones->arr);
+ }
+ 
+ /* Returns an existing struct for reuse or creates a new on if they are
+@@ -1485,7 +1712,8 @@ get_copies_structure(struct copy_prop_var_state *state)
+    if (list_is_empty(&state->unused_copy_structs_list)) {
+       copies = ralloc(state->mem_ctx, struct copies);
+       copies->ht.table = NULL;
+-      util_dynarray_init(&copies->arr, state->mem_ctx);
++      util_dynarray_init(&copies->arr.entries, state->mem_ctx);
++      copies->arr.index = NULL;
+    } else {
+       copies = list_entry(state->unused_copy_structs_list.next,
+                           struct copies, node);
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+index 47f47f9..acba5e5 100644
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -506,6 +506,11 @@ struct fd_dev_info {
+        */
+       bool prefetch_sam_helpers_quirk;
+ 
++      /* Per-GPU, per-stage descriptor prefetch limits (Mesa 8d91b023). */
++      uint32_t max_desc_prefetches_fs;
++      uint32_t max_desc_prefetches_non_fs;
++      uint32_t max_desc_prefetches_binning_vs;
++
+       /* On a750+ SUBPASS_FENCE also implicitly does CCU_RESOLVE_CLEAN */
+       bool subpass_fence_cleans_resolve;
+    } props;
+@@ -549,12 +554,21 @@ struct fd_dev_info {
+       bool QCTDD10204462_flat_ei : 1;
+       /* Do not use a0 in early preamble. */
+       bool QCTDD10789828_no_a0_ep : 1;
++      /* Hw calculates pvtmem address using wave128, so driver needs
++       * to account for this by doubling the pvtmem size in per-wave
++       * layout (Mesa 791d6d0faf).
++       */
++      bool QCTDD10982019_double_pvtmem_size : 1;
+       /* On a7xx alias.tex may hang when in between mova and (ul). */
+       bool QCTDD11147232_alias_mova : 1;
+       /* On some HW alias.tex may hang when predicated (i.e. between
+        * predt/predf and prede).
+        */
+       bool QCTDD11183148_alias_pred : 1;
++      /* On A830 indexed draws with many degenerate primitives can cause
++       * a GPC fault on KGSL when PC discards triangles early (Mesa e9532f4a05).
++       */
++      bool QCTDD11454083_indexed_draw_degenerate_prims : 1;
+       /* Whether r8g8 UBWC fast-clear work correctly. */
+       bool QCTDD12766770_r8g8_fc_alignment : 1;
+       /* When there is a main shader with single ALU instruction
+diff --git a/src/freedreno/common/freedreno_dev_info.py b/src/freedreno/common/freedreno_dev_info.py
+index d793396..86ca730 100644
+--- a/src/freedreno/common/freedreno_dev_info.py
++++ b/src/freedreno/common/freedreno_dev_info.py
+@@ -48,8 +48,10 @@ quirk_names = {
+     "QCTDD09112208": "cmdbuf_start_cs",
+     "QCTDD10204462": "flat_ei",
+     "QCTDD10789828": "no_a0_ep",
++    "QCTDD10982019": "double_pvtmem_size",
+     "QCTDD11147232": "alias_mova",
+     "QCTDD11183148": "alias_pred",
++    "QCTDD11454083": "indexed_draw_degenerate_prims",
+     "QCTDD12766770": "r8g8_fc_alignment",
+     "QCTDD13523866": "dummy_alu",
+ }
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+index 63abb5c..a64dee7 100644
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -817,6 +817,11 @@ a7xx_base = GPUProps(
+ 
+         prefetch_sam_helpers_quirk = True,
+ 
++        # Measured on a740, a750 and a830 (Mesa 8d91b023).
++        max_desc_prefetches_fs = 16,
++        max_desc_prefetches_non_fs = 16,
++        max_desc_prefetches_binning_vs = 32,
++
+         QCTDD10204462 = True,
+         QCTDD11147232 = True,
+         QCTDD11183148 = True,
+@@ -824,6 +829,10 @@ a7xx_base = GPUProps(
+ 
+ a7xx_gen1 = GPUProps(
+         supports_uav_ubwc = True,
++        # Measured on a725 (Mesa 8d91b023).
++        max_desc_prefetches_fs = 4,
++        max_desc_prefetches_non_fs = 8,
++        max_desc_prefetches_binning_vs = 16,
+         enable_tp_ubwc_flag_hint = True,
+         reading_shading_rate_requires_smask_quirk = True,
+         QCTDD08049535 = True,
+@@ -1466,7 +1475,9 @@ a8xx_gen1 = GPUProps(
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+ 
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++
++        QCTDD10982019 = True,
+ )
+ 
+ a8xx_gen2 = GPUProps(
+@@ -1487,7 +1498,9 @@ a8xx_gen2 = GPUProps(
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+         has_fs_tex_prefetch = False,
+ 
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++
++        QCTDD10982019 = False,
+ )
+ 
+ add_gpus([
+@@ -1521,7 +1534,8 @@ add_gpus([
+         GPUId(chip_id=0x44050001, name="Adreno (TM) 830"), # KGSL
+     ], A6xxGPUInfo(
+         CHIP.A8XX,
+-        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1],
++        [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen1,
++         GPUProps(QCTDD11454083 = True)],
+         num_ccu = 6,
+         num_slices = 3,
+         tile_align_w = 96,
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index d004c82..df33eef 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -159,6 +159,7 @@ static const nir_shader_compiler_options ir3_base_options = {
+    .has_find_msb_rev = true,
+    .has_imul24 = true,
+    .has_umul24 = true,
++   .has_umad24 = true,
+    .has_umul_16x16 = true,
+    .has_icsel_eqz32 = true,
+    .has_icsel_eqz16 = true,
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 0be8222..d57b07e 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -59,6 +59,11 @@ struct ir3_compiler_options {
+ 
+    /* If draw_id should be lowered in nir */
+    bool lower_draw_id;
++
++   /* CAND98-TURNIP-A830-NEXT experimental compiler switches (default false). */
++   bool anka_ir3_shuffle_bcast;
++   bool anka_cs_ubwc_tile;
++   bool anka_desc_prefetch;
+ };
+ 
+ struct ir3_compiler {
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+index 949cf44..04d6b58 100644
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -872,6 +872,15 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+          dst = ir3_MAD_S24_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
+       }
+       break;
++   case nir_op_umad24:
++      if (use_shared) {
++         dst = ir3_ADD_U_rpt(b, dst_sz,
++                             ir3_MUL_U24_rpt(b, dst_sz, src[0], 0, src[1], 0),
++                             0, src[2], 0);
++      } else {
++         dst = ir3_MAD_U24_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
++      }
++      break;
+    case nir_op_imul:
+       compile_assert(ctx, alu->def.bit_size == 8 || alu->def.bit_size == 16);
+       dst = ir3_MUL_S24_rpt(b, dst_sz, src[0], 0, src[1], 0);
+@@ -6290,7 +6299,8 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+    collect_tex_prefetches(ctx, ir);
+ 
+    if ((ctx->so->type == MESA_SHADER_FRAGMENT) &&
+-       !ctx->s->info.fs.early_fragment_tests)
++       !ctx->s->info.fs.early_fragment_tests &&
++       !ctx->s->info.fs.early_and_late_fragment_tests)
+       ctx->so->no_earlyz |= ctx->s->info.writes_memory;
+ 
+    if ((ctx->so->type == MESA_SHADER_FRAGMENT) &&
+@@ -6327,6 +6337,37 @@ ir3_compile_shader_nir(struct ir3_compiler *compiler,
+          ir3_find_sysval_regid(so, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
+       so->cs.work_group_id =
+          ir3_find_sysval_regid(so, SYSTEM_VALUE_WORKGROUP_ID);
++      bool writes_3d = false;
++      nir_foreach_function_impl (impl, ctx->s) {
++         nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++               if (instr->type != nir_instr_type_intrinsic)
++                  continue;
++               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++               switch (intr->intrinsic) {
++               case nir_intrinsic_image_store:
++               case nir_intrinsic_bindless_image_store:
++               case nir_intrinsic_image_atomic:
++               case nir_intrinsic_bindless_image_atomic:
++               case nir_intrinsic_image_atomic_swap:
++               case nir_intrinsic_bindless_image_atomic_swap:
++                  if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_3D ||
++                      nir_intrinsic_image_array(intr))
++                     writes_3d = true;
++                  break;
++               default:
++                  break;
++               }
++               if (writes_3d)
++                  break;
++            }
++            if (writes_3d)
++               break;
++         }
++         if (writes_3d)
++            break;
++      }
++      so->cs.writes_3d_image = writes_3d;
+    } else {
+       so->vtxid_base = ir3_find_sysval_regid(so, SYSTEM_VALUE_VERTEX_ID_ZERO_BASE);
+    }
+diff --git a/src/freedreno/ir3/ir3_lower_spill.c b/src/freedreno/ir3/ir3_lower_spill.c
+index e3f6b9a..cd375cb 100644
+--- a/src/freedreno/ir3/ir3_lower_spill.c
++++ b/src/freedreno/ir3/ir3_lower_spill.c
+@@ -94,14 +94,14 @@ handle_oob_offset_reload(struct ir3_instruction *reload)
+ }
+ 
+ static void
+-split_spill(struct ir3_instruction *spill)
++split_spill(struct ir3_instruction *spill, unsigned max_components)
+ {
+    unsigned orig_components = spill->srcs[2]->uim_val;
+ 
+    /* We don't handle splitting dependencies. */
+    assert(spill->deps_count == 0);
+ 
+-   if (orig_components <= 4) {
++   if (orig_components <= max_components) {
+       if (spill->srcs[1]->flags & IR3_REG_ARRAY) {
+          spill->srcs[1]->wrmask = MASK(orig_components);
+          spill->srcs[1]->num = spill->srcs[1]->array.base;
+@@ -110,8 +110,8 @@ split_spill(struct ir3_instruction *spill)
+       return;
+    }
+ 
+-   for (unsigned comp = 0; comp < orig_components; comp += 4) {
+-      unsigned components = MIN2(orig_components - comp, 4);
++   for (unsigned comp = 0; comp < orig_components; comp += max_components) {
++      unsigned components = MIN2(orig_components - comp, max_components);
+       struct ir3_instruction *clone = ir3_instr_clone(spill);
+       ir3_instr_move_before(clone, spill);
+ 
+@@ -131,13 +131,13 @@ split_spill(struct ir3_instruction *spill)
+ }
+ 
+ static void
+-split_reload(struct ir3_instruction *reload)
++split_reload(struct ir3_instruction *reload, unsigned max_components)
+ {
+    unsigned orig_components = reload->srcs[2]->uim_val;
+ 
+    assert(reload->deps_count == 0);
+ 
+-   if (orig_components <= 4) {
++   if (orig_components <= max_components) {
+       if (reload->dsts[0]->flags & IR3_REG_ARRAY) {
+          reload->dsts[0]->wrmask = MASK(orig_components);
+          reload->dsts[0]->num = reload->dsts[0]->array.base;
+@@ -146,8 +146,8 @@ split_reload(struct ir3_instruction *reload)
+       return;
+    }
+ 
+-   for (unsigned comp = 0; comp < orig_components; comp += 4) {
+-      unsigned components = MIN2(orig_components - comp, 4);
++   for (unsigned comp = 0; comp < orig_components; comp += max_components) {
++      unsigned components = MIN2(orig_components - comp, max_components);
+       struct ir3_instruction *clone = ir3_instr_clone(reload);
+       ir3_instr_move_before(clone, reload);
+ 
+@@ -198,14 +198,26 @@ add_spill_reload_deps(struct ir3_block *block)
+ bool
+ ir3_lower_spill(struct ir3 *ir)
+ {
++   /* Compute shaders on a6xx+ use the per-wave private memory layout, which
++    * interleaves the fibers of a wave dword by dword, unless some ldp/stp
++    * accesses more than one dword (ir3_collect_info, multi_dword_ldp_stp).
++    * A single vec2 spill would otherwise drop the whole shader to the
++    * per-fiber layout, where each lane of a spill or reload touches its own
++    * cache line, one fiber size apart. Spill one dword at a time instead.
++    */
++   unsigned max_components =
++      (ir->compiler->gen >= 6 &&
++       mesa_shader_stage_is_compute(ir->type))
++         ? 1 : 4;
++
+    foreach_block (block, &ir->block_list) {
+       foreach_instr_safe (instr, &block->instr_list) {
+          if (instr->opc == OPC_SPILL_MACRO) {
+             handle_oob_offset_spill(instr);
+-            split_spill(instr);
++            split_spill(instr, max_components);
+          } else if (instr->opc == OPC_RELOAD_MACRO) {
+             handle_oob_offset_reload(instr);
+-            split_reload(instr);
++            split_reload(instr, max_components);
+          }
+       }
+ 
+diff --git a/src/freedreno/ir3/ir3_lower_subgroups.c b/src/freedreno/ir3/ir3_lower_subgroups.c
+index c354289..4086062 100644
+--- a/src/freedreno/ir3/ir3_lower_subgroups.c
++++ b/src/freedreno/ir3/ir3_lower_subgroups.c
+@@ -838,19 +838,96 @@ make_shuffle_uniform(nir_builder *b, nir_def *val, nir_def *index,
+    return nir_load_var(b, result);
+ }
+ 
++/* Variant of make_shuffle_uniform for shuffle(val, abs_index) with a divergent
++ * abs_index (DroidDeck 0006-ir3-shuffle-broadcast). Each iteration serves both
++ * all invocations requesting the same absolute source (broadcast via
++ * read_invocation_cond_ir3) and all invocations requesting the same relative
++ * offset (uniform rotate), finishing half-wave broadcasts in 1-2 iterations
++ * instead of 32-64 serial waterfall iterations.
++ */
++static nir_def *
++make_shuffle_mixed(nir_builder *b, nir_def *val, nir_def *abs_index,
++                   nir_def *rel_index)
++{
++   nir_variable *done =
++      nir_local_variable_create(b->impl, glsl_bool_type(), "done");
++   nir_store_var(b, done, nir_imm_false(b), 1);
++   nir_variable *result =
++      nir_local_variable_create(b->impl, glsl_type_for_def(val), "result");
++   nir_store_var(b, result, nir_undef(b, 1, val->bit_size), 1);
++
++   nir_loop *loop = nir_push_loop(b);
++   {
++      nir_def *was_done = nir_load_var(b, done);
++      nir_def *pending = nir_inot(b, was_done);
++      nir_def *next_abs = nir_read_invocation_cond_ir3(
++         b, abs_index->bit_size, abs_index, pending);
++      next_abs->divergent = false;
++      nir_def *next_rel = nir_read_invocation_cond_ir3(
++         b, rel_index->bit_size, rel_index, pending);
++      next_rel->divergent = false;
++
++      nir_def *bcast = nir_read_invocation_cond_ir3(
++         b, val->bit_size, val,
++         nir_ieq(b, nir_load_subgroup_invocation(b), next_abs));
++      bcast->divergent = false;
++      nir_def *rot = shuffle_to_uniform(b, nir_intrinsic_shuffle, val, next_rel);
++
++      nir_def *hit_abs = nir_ieq(b, abs_index, next_abs);
++      nir_def *hit_rel = nir_ieq(b, rel_index, next_rel);
++      nir_def *take_abs = nir_iand(b, pending, hit_abs);
++      nir_def *take_rel =
++         nir_iand(b, pending, nir_iand(b, nir_inot(b, hit_abs), hit_rel));
++
++      nir_def *res = nir_load_var(b, result);
++      res = nir_bcsel(b, take_rel, rot, res);
++      res = nir_bcsel(b, take_abs, bcast, res);
++      nir_store_var(b, result, res, 1);
++
++      nir_def *now_done = nir_ior(b, was_done, nir_ior(b, hit_abs, hit_rel));
++      nir_store_var(b, done, now_done, 1);
++      nir_break_if(b, nir_vote_all(b, 1, now_done));
++   }
++   nir_pop_loop(b, loop);
++
++   return nir_load_var(b, result);
++}
++
+ static nir_def *
+ lower_shuffle(nir_builder *b, nir_instr *instr, void *data)
+ {
++   const struct ir3_compiler *compiler = data;
++   const bool use_bcast = compiler->options.anka_ir3_shuffle_bcast;
+    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+    nir_def *val = intrin->src[0].ssa;
+    nir_def *index = intrin->src[1].ssa;
+ 
+    if (intrin->intrinsic == nir_intrinsic_shuffle) {
++      nir_def *abs_index = index;
++      if (use_bcast && !abs_index->divergent && val->bit_size == 32 &&
++          val->num_components == 1 && abs_index->bit_size == 32) {
++         nir_def *res = nir_read_invocation_cond_ir3(
++            b, val->bit_size, val,
++            nir_ieq(b, nir_load_subgroup_invocation(b), abs_index));
++         res->divergent = false;
++         return res;
++      }
+       /* The hw only does relative shuffles/rotates so transform shuffle(val, x)
+        * into rotate(val, x - gl_SubgroupInvocationID) which is valid since we
+        * make sure to only use it with uniform indices.
+        */
+       index = nir_isub(b, index, nir_load_subgroup_invocation(b));
++
++      if (!index->divergent) {
++         return shuffle_to_uniform(b, intrin->intrinsic, val, index);
++      }
++
++      if (use_bcast && val->bit_size == 32 && val->num_components == 1 &&
++          abs_index->bit_size == 32) {
++         return make_shuffle_mixed(b, val, abs_index, index);
++      }
++
++      return make_shuffle_uniform(b, val, index, intrin->intrinsic);
+    }
+ 
+    if (!index->divergent) {
+@@ -874,5 +951,5 @@ ir3_nir_lower_shuffle(nir_shader *nir, struct ir3_shader *shader)
+ 
+    nir_divergence_analysis(nir);
+    return nir_shader_lower_instructions(nir, filter_shuffle, lower_shuffle,
+-                                        NULL);
++                                        shader->compiler);
+ }
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+index 6e6f09e..fc249b3 100644
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -718,6 +718,153 @@ ir3_nir_min_lod_workaround(nir_shader *shader)
+       nir_metadata_control_flow, NULL);
+ }
+ 
++static bool
++ssbo_offset_op(nir_scalar value, nir_op op)
++{
++   return nir_def_instr(value.def)->type == nir_instr_type_alu &&
++          nir_scalar_alu_op(value) == op;
++}
++
++static bool
++ssbo_offset_mask(nir_scalar value, uint32_t mask, nir_scalar *src)
++{
++   if (!ssbo_offset_op(value, nir_op_iand))
++      return false;
++
++   nir_scalar a = nir_scalar_chase_alu_src(value, 0);
++   nir_scalar b = nir_scalar_chase_alu_src(value, 1);
++   if (nir_scalar_is_const(a)) {
++      *src = b;
++      return nir_scalar_as_uint(a) == mask;
++   }
++
++   *src = a;
++   return nir_scalar_is_const(b) && nir_scalar_as_uint(b) == mask;
++}
++
++struct ssbo_offset_sum {
++   nir_scalar terms[8];
++   unsigned count;
++   unsigned remaining;
++   uint32_t constant;
++};
++
++static bool
++ssbo_offset_collect(nir_scalar value, struct ssbo_offset_sum *sum)
++{
++   if (!sum->remaining)
++      return false;
++   sum->remaining--;
++
++   value = nir_scalar_chase_movs(value);
++   if (nir_scalar_is_const(value)) {
++      sum->constant += (uint32_t)nir_scalar_as_uint(value);
++      return true;
++   }
++   if (ssbo_offset_op(value, nir_op_iadd))
++      return ssbo_offset_collect(nir_scalar_chase_alu_src(value, 0), sum) &&
++             ssbo_offset_collect(nir_scalar_chase_alu_src(value, 1), sum);
++   if (sum->count == ARRAY_SIZE(sum->terms))
++      return false;
++   sum->terms[sum->count++] = value;
++   return true;
++}
++
++/* Expose constant byte offsets to the existing SSBO vectorizer. The
++ * translation rounds byte offsets down to a word after subtracting a
++ * 64-byte-aligned base. Keep the arithmetic 32-bit throughout.
++ */
++static bool
++ir3_nir_opt_ssbo_offset_instr(nir_builder *b, nir_instr *instr, void *data)
++{
++   if (instr->type != nir_instr_type_intrinsic)
++      return false;
++
++   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++   nir_src *offset;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_ssbo:
++      if (intr->def.bit_size != 32)
++         return false;
++      offset = &intr->src[1];
++      break;
++   case nir_intrinsic_store_ssbo:
++      if (intr->src[0].ssa->bit_size != 32)
++         return false;
++      offset = &intr->src[2];
++      break;
++   default:
++      return false;
++   }
++
++   if (intr->num_components != 1 || offset->ssa->bit_size != 32 ||
++       (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_KEEP_SCALAR)))
++      return false;
++
++   nir_scalar value = nir_scalar_chase_movs(nir_get_scalar(offset->ssa, 0));
++   nir_scalar bytes;
++   unsigned shift = nir_intrinsic_offset_shift(intr);
++   if (shift == 2) {
++      /* Turnip can already have expressed the offset in words. Only undo
++       * an actual logical shift so no high bits of a word offset are lost.
++       */
++      if (!ssbo_offset_op(value, nir_op_ushr))
++         return false;
++      nir_scalar amount = nir_scalar_chase_alu_src(value, 1);
++      if (!nir_scalar_is_const(amount) || nir_scalar_as_uint(amount) != 2)
++         return false;
++      bytes = nir_scalar_chase_alu_src(value, 0);
++   } else if (shift != 0 ||
++              !ssbo_offset_mask(value, UINT32_MAX - 3, &bytes)) {
++      return false;
++   }
++
++   struct ssbo_offset_sum sum = { .remaining = 16 };
++   if (!ssbo_offset_collect(bytes, &sum))
++      return false;
++
++   /* NIR algebraic represents subtraction as addition of a negation. */
++   bool cancelled = false;
++   for (unsigned i = 0; i < sum.count && !cancelled; i++) {
++      if (!ssbo_offset_op(sum.terms[i], nir_op_ineg))
++         continue;
++      nir_scalar mask = nir_scalar_chase_alu_src(sum.terms[i], 0);
++      nir_scalar base;
++      if (!ssbo_offset_mask(mask, UINT32_MAX - 63, &base))
++         continue;
++
++      base = nir_scalar_chase_movs(base);
++      for (unsigned j = 0; j < sum.count; j++) {
++         if (i == j || !nir_scalar_equal(sum.terms[j], base))
++            continue;
++         /* Cancel only the exact SSA value, never an equivalent-looking load. */
++         sum.terms[i].def = NULL;
++         cancelled = true;
++         b->cursor = nir_before_instr(instr);
++         nir_def *low = nir_iand_imm(b, nir_mov_scalar(b, base), 63);
++         sum.terms[j] = nir_get_scalar(low, 0);
++         break;
++      }
++   }
++
++   uint32_t aligned_addend = sum.constant & ~UINT32_C(3);
++   if (!cancelled && !aligned_addend)
++      return false;
++
++   b->cursor = nir_before_instr(instr);
++   nir_def *dynamic = nir_imm_int(b, sum.constant & 3);
++   for (unsigned i = 0; i < sum.count; i++) {
++      if (sum.terms[i].def)
++         dynamic = nir_iadd(b, dynamic, nir_mov_scalar(b, sum.terms[i]));
++   }
++
++   /* ((x + 4*k) & ~3) == (x & ~3) + 4*k modulo 2^32. */
++   nir_def *canonical = nir_iand_imm(b, dynamic, UINT32_MAX - 3);
++   nir_src_rewrite(offset, nir_iadd_imm(b, canonical, aligned_addend));
++   nir_intrinsic_set_offset_shift(intr, 0);
++   return true;
++}
++
+ void
+ ir3_finalize_nir(struct ir3_compiler *compiler,
+                  const struct ir3_shader_nir_options *options,
+@@ -824,6 +971,16 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
+     * SSBO load/store with a different pointer looks like it has a different
+     * descriptor, even when it doesn't.
+     */
++   if (options->ssbo_offset_vec &&
++       OPT(s, nir_shader_instructions_pass, ir3_nir_opt_ssbo_offset_instr,
++           nir_metadata_control_flow, NULL)) {
++      /* Fold identities and share equivalent masked bases before vectorizing. */
++      OPT(s, nir_opt_copy_prop);
++      OPT(s, nir_opt_constant_folding);
++      OPT(s, nir_opt_cse);
++      progress = true;
++   }
++
+    nir_load_store_vectorize_options vectorize_opts = {
+       .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_shared |
+                nir_var_uniform | nir_var_mem_global | nir_var_shader_temp,
+diff --git a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+index 3a1a41d..ba1afb8 100644
+--- a/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
++++ b/src/freedreno/ir3/ir3_nir_analyze_ubo_ranges.c
+@@ -219,7 +219,7 @@ handle_partial_const(nir_builder *b, nir_def **srcp, int *offp)
+    nir_alu_instr *alu = nir_def_as_alu((*srcp));
+    assert(alu->def.num_components == 1);
+ 
+-   if (alu->op == nir_op_imad24_ir3) {
++   if (alu->op == nir_op_imad24_ir3 || alu->op == nir_op_umad24) {
+       /* This case is slightly more complicated as we need to
+        * replace the imad24_ir3 with an imul24:
+        */
+@@ -227,8 +227,13 @@ handle_partial_const(nir_builder *b, nir_def **srcp, int *offp)
+          return;
+ 
+       *offp += nir_src_as_uint(alu->src[2].src);
+-      *srcp = nir_imul24(b, nir_ssa_for_alu_src(b, alu, 0),
+-                         nir_ssa_for_alu_src(b, alu, 1));
++      if (alu->op == nir_op_imad24_ir3) {
++         *srcp = nir_imul24(b, nir_ssa_for_alu_src(b, alu, 0),
++                            nir_ssa_for_alu_src(b, alu, 1));
++      } else {
++         *srcp = nir_umul24(b, nir_ssa_for_alu_src(b, alu, 0),
++                            nir_ssa_for_alu_src(b, alu, 1));
++      }
+ 
+       return;
+    }
+diff --git a/src/freedreno/ir3/ir3_nir_imul.py b/src/freedreno/ir3/ir3_nir_imul.py
+index e623513..75cf39b 100644
+--- a/src/freedreno/ir3/ir3_nir_imul.py
++++ b/src/freedreno/ir3/ir3_nir_imul.py
+@@ -13,6 +13,7 @@ imul_lowering = [
+         # run late, and this is kinda imul related, this seems like a
+         # good place for it:
+         (('iadd', ('imul24', 'a', 'b'), 'c'), ('imad24_ir3', 'a', 'b', 'c')),
++        (('iadd', ('umul24(is_only_used_by_iadd)', 'a', 'b'), 'c'), ('umad24', 'a', 'b', 'c')),
+ ]
+ 
+ 
+diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+index 53bce13..9f5fac9 100644
+--- a/src/freedreno/ir3/ir3_nir_opt_preamble.c
++++ b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+@@ -312,7 +312,9 @@ ir3_nir_opt_preamble(nir_shader *nir, struct ir3_shader_variant *v)
+ 
+    if (!v->binning_pass) {
+       uint32_t preamble_size_vec4 =
+-         align(DIV_ROUND_UP(size, 4), v->compiler->const_upload_unit);
++         v->compiler->options.anka_desc_prefetch
++            ? DIV_ROUND_UP(size, 4)
++            : align(DIV_ROUND_UP(size, 4), v->compiler->const_upload_unit);
+       ir3_const_alloc(&ir3_const_state_mut(v)->allocs, IR3_CONST_ALLOC_PREAMBLE,
+                       preamble_size_vec4, v->compiler->const_upload_unit);
+    }
+@@ -618,6 +620,8 @@ add_prefetch(struct prefetches *prefetches, nir_def *def)
+ 
+ struct prefetch_state {
+    struct prefetches tex, sampler;
++   unsigned max_prefetches;
++   bool ubo_in_sampler_cache;
+ };
+ 
+ static bool
+@@ -656,7 +660,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+       bool tex_already_prefetched = is_already_prefetched(&state->tex, descs[0]);
+ 
+       if (!tex_already_prefetched &&
+-          state->tex.num_prefetches == MAX_PREFETCHES)
++          state->tex.num_prefetches == state->max_prefetches)
+          return false;
+ 
+       assert(texture_index >= 0);
+@@ -665,7 +669,7 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+             is_already_prefetched(&state->sampler, descs[1]);
+ 
+          if (!sampler_already_prefetched &&
+-             state->sampler.num_prefetches == MAX_PREFETCHES)
++             state->sampler.num_prefetches == state->max_prefetches)
+             return false;
+ 
+          if (tex_already_prefetched && sampler_already_prefetched)
+@@ -687,15 +691,21 @@ emit_descriptor_prefetch(nir_builder *b, nir_instr *instr, nir_def **descs,
+    } else {
+       assert(instr->type == nir_instr_type_intrinsic);
+ 
+-      if (state->tex.num_prefetches == MAX_PREFETCHES)
++      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++      struct prefetches *prefetches =
++         (state->ubo_in_sampler_cache &&
++          intrin->intrinsic == nir_intrinsic_load_ubo)
++            ? &state->sampler
++            : &state->tex;
++
++      if (prefetches->num_prefetches == state->max_prefetches)
+          return false;
+ 
+-      if (is_already_prefetched(&state->tex, descs[0]))
++      if (is_already_prefetched(prefetches, descs[0]))
+          return false;
+ 
+-      add_prefetch(&state->tex, descs[0]);
++      add_prefetch(prefetches, descs[0]);
+ 
+-      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+       if (intrin->intrinsic == nir_intrinsic_load_ubo)
+          nir_prefetch_ubo_ir3(b, descs[0], .access = access);
+       else
+@@ -726,6 +736,20 @@ bool
+ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+ {
+    const struct ir3_const_state *const_state = ir3_const_state(v);
++   unsigned max_prefetches = MAX_PREFETCHES;
++   const bool opt_prefetch = v->compiler->options.anka_desc_prefetch;
++   if (opt_prefetch) {
++      const struct fd_dev_info *info = v->compiler->info;
++      if (v->binning_pass)
++         max_prefetches = info->props.max_desc_prefetches_binning_vs;
++      else if (v->type == MESA_SHADER_FRAGMENT)
++         max_prefetches = info->props.max_desc_prefetches_fs;
++      else
++         max_prefetches = info->props.max_desc_prefetches_non_fs;
++      if (max_prefetches == 0)
++         return false;
++      assert(max_prefetches <= MAX_PREFETCHES);
++   }
+ 
+    nir_function_impl *main = nir_shader_get_entrypoint(nir);
+    struct set instr_set;
+@@ -734,7 +758,10 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+    nir_function_impl *preamble = main->preamble ? main->preamble->impl : NULL;
+    nir_builder b;
+    bool progress = false;
+-   struct prefetch_state state = {};
++   struct prefetch_state state = {
++      .max_prefetches = max_prefetches,
++      .ubo_in_sampler_cache = opt_prefetch,
++   };
+ 
+    nir_def **preamble_defs =
+       calloc(const_state->allocs.consts[IR3_CONST_ALLOC_PREAMBLE].size_vec4 * 4,
+@@ -838,8 +865,8 @@ ir3_nir_opt_prefetch_descriptors(nir_shader *nir, struct ir3_shader_variant *v)
+          progress |= emit_descriptor_prefetch(&b, instr, preamble_descs, &state,
+                                               is_speculatable);
+ 
+-         if (state.sampler.num_prefetches == MAX_PREFETCHES &&
+-             state.tex.num_prefetches == MAX_PREFETCHES)
++         if (state.sampler.num_prefetches == state.max_prefetches &&
++             state.tex.num_prefetches == state.max_prefetches)
+             goto finished;
+       }
+    }
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 3f7bb6f..0b86d93 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -430,6 +430,32 @@ could_sched(struct ir3_sched_ctx *ctx,
+    return !should_skip(ctx, instr);
+ }
+ 
++/* For an instruction that writes a0.x/a1.x: false if it has indirect users
++ * (instructions whose address is this write) and none of them could be
++ * scheduled once it is.
++ *
++ * The indirect users are found through instr->uses (the address is an SSA
++ * source, so every user is in it, and split_addr() fills the uses of the
++ * clones it creates) rather than by scanning ir->a0_users/a1_users, which hold
++ * every indirect instruction of the shader: that scan made each check
++ * O(indirect instructions) and the scheduling of large blocks quadratic.
++ */
++static bool
++addr_users_could_sched(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
++{
++   bool has_users = false;
++
++   foreach_ssa_use (indirect, instr) {
++      if (!indirect->address || indirect->address->def != instr->dsts[0])
++         continue;
++      has_users = true;
++      if (could_sched(ctx, indirect, instr))
++         return true;
++   }
++
++   return !has_users;
++}
++
+ /* Check if instruction is ok to schedule.  Make sure it is not blocked
+  * by use of addr/predicate register, etc.
+  */
+@@ -456,41 +482,8 @@ check_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+     * NOTE if any instructions use pred register and have other
+     * src args, we would need to do the same for writes_pred()..
+     */
+-   if (writes_addr0(instr) && instr->uses) {
+-      struct ir3 *ir = instr->block->shader;
+-      bool ready = false;
+-      bool has_users = false;
+-      for (unsigned i = 0; (i < ir->a0_users_count) && !ready; i++) {
+-         struct ir3_instruction *indirect = ir->a0_users[i];
+-         if (!indirect)
+-            continue;
+-         if (indirect->address->def != instr->dsts[0])
+-            continue;
+-         has_users = true;
+-         ready = could_sched(ctx, indirect, instr);
+-      }
+-
+-      /* nothing could be scheduled, so keep looking: */
+-      if (has_users && !ready)
+-         return false;
+-   }
+-
+-   if (writes_addr1(instr) && instr->uses) {
+-      struct ir3 *ir = instr->block->shader;
+-      bool ready = false;
+-      bool has_users = false;
+-      for (unsigned i = 0; (i < ir->a1_users_count) && !ready; i++) {
+-         struct ir3_instruction *indirect = ir->a1_users[i];
+-         if (!indirect)
+-            continue;
+-         if (indirect->address->def != instr->dsts[0])
+-            continue;
+-         has_users = true;
+-         ready = could_sched(ctx, indirect, instr);
+-      }
+-
+-      /* nothing could be scheduled, so keep looking: */
+-      if (has_users && !ready)
++   if ((writes_addr0(instr) || writes_addr1(instr)) && instr->uses) {
++      if (!addr_users_could_sched(ctx, instr))
+          return false;
+    }
+ 
+diff --git a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+index 87571bf..f80c172 100644
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -610,6 +610,7 @@ struct ir3_shader_nir_options {
+     * conservative.
+     */
+    nir_variable_mode robust_modes;
++   bool ssbo_offset_vec;
+ };
+ 
+ struct ir3_shader_options {
+@@ -989,6 +990,7 @@ struct ir3_shader_variant {
+          unsigned req_local_mem;
+          bool force_linear_dispatch;
+          bool round_robin_mode;
++         bool writes_3d_image;
+          uint32_t local_invocation_id;
+          uint32_t work_group_id;
+       } cs;
+@@ -1516,6 +1518,43 @@ ir3_shader_branchstack_hw(const struct ir3_shader_variant *v)
+    return align(MIN2(v->branchstack, v->compiler->max_branchstack), 2);
+ }
+ 
++/* Z column order (SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN) launches all
++ * workgroups along z of one (x, y) back to back. When writing a 3D or array
++ * image, launching slice by slice improves UBWC cache locality if a workgroup
++ * spans several slices or if a slice is small (Mesa 38c71656be).
++ */
++static inline bool
++ir3_cs_z_column_order(const struct ir3_shader_variant *v,
++                      const uint16_t *local_size, const uint32_t *num_groups)
++{
++   if (!v->cs.writes_3d_image)
++      return true;
++   if (local_size[2] > 1)
++      return false;
++   if (!num_groups)
++      return true;
++
++   uint64_t slice_size =
++      (uint64_t)num_groups[0] * local_size[0] * num_groups[1] * local_size[1];
++   return slice_size > 16384;
++}
++
++/* Without z column order, align workgroup tile height to 16-row UBWC
++ * macrotiles: 16 / gcd(local_size_y, 16) (Mesa be1c90639d).
++ */
++static inline unsigned
++ir3_cs_wg_tile_height(unsigned local_size_y, bool z_column_order)
++{
++   assert(local_size_y > 0);
++   if (z_column_order) {
++      return (local_size_y % 8 == 0)   ? 3
++             : (local_size_y % 4 == 0) ? 5
++             : (local_size_y % 2 == 0) ? 9
++                                       : 17;
++   }
++   return 16 >> MIN2(ffs(local_size_y) - 1, 4);
++}
++
+ ENDC;
+ 
+ #endif /* IR3_SHADER_H_ */
+diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+index 0b6ccc8..5a30db5 100644
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -1216,11 +1216,16 @@ r3d_common(struct tu_cmd_buffer *cmd, struct tu_cs *cs, enum r3d_type type,
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   if (CHIP >= A8XX)
++      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
+ 
+-   with_crb (cs, 2 * 5 + 2 * 12) {
++   with_crb (cs, 2 * 5 + 2 * 12 + 2 * 3) {
+       tu6_emit_xs_config<CHIP>(crb, { .vs = vs, .fs = fs });
+       struct tu_pvtmem_config pvtmem = {};
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_VERTEX, vs, &pvtmem, vs_iova);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_CTRL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_TESS_EVAL, NULL, &pvtmem, 0);
++      tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_GEOMETRY, NULL, &pvtmem, 0);
+       tu6_emit_xs<CHIP>(crb, cs->device, MESA_SHADER_FRAGMENT, fs, &pvtmem, fs_iova);
+    }
+ 
+@@ -6078,6 +6083,12 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+    const struct fdl6_view *src_fdl_view = tu_image_view_fdl_view(src_iview, separate_stencil);
+    const struct fdl6_view *dst_fdl_view = tu_image_view_fdl_view(dst_iview, separate_stencil);
+ 
++   /* sync GMEM writes with CACHE. */
++   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++
++   /* Wait for CACHE_INVALIDATE to land. Without a WFI, CP_REG_TO_SCRATCH may read stale values. */
++   tu_cs_emit_wfi(cs);
++
+    /* RB_CNTL/GRAS_SC_BIN_CNTL are normally only set once and they
+     * aren't set until we know whether we're HW binning or not, and we want to
+     * avoid a dependence on that here to be able to store attachments before
+@@ -6099,12 +6110,6 @@ store_3d_blit(struct tu_cmd_buffer *cmd,
+ 
+    r3d_src_gmem<CHIP>(cmd, cs, src_fdl_view, src_format, dst_format, gmem_offset, cpp);
+ 
+-   /* sync GMEM writes with CACHE. */
+-   tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
+-
+-   /* Wait for CACHE_INVALIDATE to land */
+-   tu_cs_emit_wfi(cs);
+-
+    r3d_run(cmd, cs);
+ 
+    r3d_teardown<CHIP>(cmd, cs);
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index ca3fca5..1195801 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -979,6 +979,7 @@ struct tu_bin_size_params {
+    enum a6xx_lrz_feedback_mask lrz_feedback_zmode_mask;
+    bool force_lrz_dis;
+    bool cons_vis_in_binning;
++   bool force_bi_dir_lrz_disable;
+ };
+ 
+ template <chip CHIP>
+@@ -996,7 +997,8 @@ tu6_emit_bin_size(struct tu_cs *cs,
+                                  .buffers_location = p.buffers_location,
+                                  .lrz_feedback_zmode_mask = p.lrz_feedback_zmode_mask,
+                                  .force_lrz_dis = p.force_lrz_dis,
+-                                 .cons_vis_in_binning = p.cons_vis_in_binning, ));
++                                 .cons_vis_in_binning = p.cons_vis_in_binning,
++                                 .force_bi_dir_lrz_disable = p.force_bi_dir_lrz_disable, ));
+ 
+    tu_cs_emit_regs(cs, RB_CNTL(CHIP,
+                         .binw = bin_w,
+@@ -1552,6 +1554,8 @@ tu6_emit_bin_size_gmem(struct tu_cmd_buffer *cmd,
+                   LRZ_FEEDBACK_EARLY_Z_LATE_Z)
+                : LRZ_FEEDBACK_NONE,
+          .force_lrz_dis = CHIP >= A7XX && disable_lrz,
++         .force_bi_dir_lrz_disable =
++            CHIP >= A8XX && disable_lrz && phys_dev->compiler_options.anka_hw_regs,
+       });
+ 
+ }
+@@ -2310,8 +2314,15 @@ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+    tu_cs_emit_write_reg(cs, REG_A6XX_VFD_RENDER_MODE, 0x00000000);
+ 
+    tu_cs_emit_regs(cs, A6XX_RB_ALPHA_TEST_CNTL()); /* always disable alpha test */
+-   if (CHIP >= A8XX)
++   if (CHIP >= A8XX) {
+       tu_cs_emit_regs(cs, SP_ALPHA_TEST_CNTL(CHIP));
++      if (phys_dev->compiler_options.anka_hw_regs) {
++         tu_cs_emit_regs(cs, RB_RESOLVE_CR_CNTL(CHIP, .dword = 0x00000001));
++         tu_cs_emit_regs(cs, SP_PS_HYSTERESIS(CHIP, .dword = 0x00000c00));
++         tu_cs_emit_regs(cs, SP_VS_HYSTERESIS(CHIP, .dword = 0x00000400));
++         tu_cs_emit_regs(cs, SP_CS_HYSTERESIS(CHIP, .dword = 0x00000400));
++      }
++   }
+ 
+    tu_cs_emit_regs(cs, A6XX_TPL1_GFX_BORDER_COLOR_BASE(.qword = dev->global_bo->iova + gb_offset(bcolor_builtin)));
+    tu_cs_emit_regs(cs, A6XX_TPL1_CS_BORDER_COLOR_BASE(.qword = dev->global_bo->iova + gb_offset(bcolor_builtin)));
+@@ -2493,6 +2504,8 @@ tu_init_hw(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+          .gfx_shared_const = true,
+          .cs_bindless = CHIP == A6XX ? 0x1f : 0xff,
+          .gfx_bindless = CHIP == A6XX ? 0x1f : 0xff,));
++   if (CHIP >= A8XX)
++      tu_emit_bindless_invalidate<CHIP>(cs, true, true);
+ 
+    tu_cs_emit_wfi(cs);
+ 
+@@ -3347,7 +3360,7 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+    if (CHIP == A6XX) {
+       tu_lrz_sysmem_begin<CHIP>(cmd, cs);
+    } else {
+-      if (tu7_emit_concurrent_binning_start(cmd, cs, false)) {
++      if (tu7_emit_concurrent_binning_start(cmd, cs, cmd->state.rp.lrz_ordered_feedback)) {
+          tu7_emit_concurrent_binning_sysmem<CHIP>(cmd, cs);
+       } else {
+          tu_lrz_sysmem_begin<CHIP>(cmd, cs);
+@@ -3367,6 +3380,8 @@ tu6_sysmem_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+          cmd->device->physical_device->info->props.has_lrz_feedback
+             ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_Z_LATE_Z
+             : LRZ_FEEDBACK_NONE,
++      .force_bi_dir_lrz_disable =
++         CHIP >= A8XX && cmd->device->physical_device->compiler_options.anka_hw_regs,
+    });
+ 
+    if (CHIP >= A7XX) {
+@@ -3479,7 +3494,8 @@ tu7_emit_concurrent_binning_gmem(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       "xfb/prim-gen/prim-counters/vtx-stats query is running");
+    tu7_cb_disable_reason(!use_hw_binning, cmd, "hw binning disabled");
+ 
+-   if (!tu7_emit_concurrent_binning_start(cmd, cs, disable_cb || !use_hw_binning))
++   if (!tu7_emit_concurrent_binning_start(
++          cmd, cs, disable_cb || !use_hw_binning || cmd->state.rp.lrz_ordered_feedback))
+       return false;
+ 
+    tu7_emit_concurrent_binning(cmd, cs);
+@@ -3665,11 +3681,13 @@ tu6_tile_render_begin(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+       tu6_emit_bin_size<CHIP>(cs, tiling->tile0.width, tiling->tile0.height,
+                               {
+                                  .render_mode = BINNING_PASS,
++                                 .force_lrz_write_dis = cmd->state.rp.lrz_ordered_feedback,
+                                  .buffers_location = BUFFERS_IN_GMEM,
+                                  .lrz_feedback_zmode_mask =
+                                     phys_dev->info->props.has_lrz_feedback
+                                        ? LRZ_FEEDBACK_EARLY_Z_LATE_Z
+                                        : LRZ_FEEDBACK_NONE,
++                                 .force_lrz_dis = cmd->state.rp.lrz_ordered_feedback,
+                                  .cons_vis_in_binning = pass->has_fdm &&
+                                     !cmd->device->instance->drirc.misc.disable_conservative_fdm_binning,
+                               });
+@@ -4831,10 +4849,9 @@ tu6_emit_descriptor_sets(struct tu_cmd_buffer *cmd,
+       }
+    }
+ 
+-   tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
+-      .cs_bindless = bind_point == VK_PIPELINE_BIND_POINT_COMPUTE ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-      .gfx_bindless = bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS ? CHIP == A6XX ? 0x1f : 0xff : 0,
+-   ));
++   tu_emit_bindless_invalidate<CHIP>(cs,
++      bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS,
++      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE);
+ 
+    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+       assert(cs->cur == cs->end); /* validate draw state size */
+@@ -4894,7 +4911,9 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
+       descriptors_state->set_iova[idx] = set ?
+          (set->va | BINDLESS_DESCRIPTOR_64B) : 0;
+ 
+-      if (cmd->device->physical_device->compiler_options.enable_ssbo_emulation)
++      /* Compute consts are emitted on every dispatch (Mesa 88b01a7c26). */
++      if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
++          cmd->state.program && cmd->state.program->uses_bindless_base_addrs)
+          cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+ 
+       if (!set)
+@@ -5070,7 +5089,9 @@ tu_set_descriptor_buffer_offsets(
+           info->pOffsets[i]) |
+          BINDLESS_DESCRIPTOR_64B;
+ 
+-      if (cmd->device->physical_device->compiler_options.enable_ssbo_emulation ||
++      /* Compute consts are emitted on every dispatch (Mesa 88b01a7c26). */
++      if ((bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
++           cmd->state.program && cmd->state.program->uses_bindless_base_addrs) ||
+           set_layout->has_inline_uniforms)
+          cmd->state.dirty |= TU_CMD_DIRTY_SHADER_CONSTS;
+    }
+@@ -5355,6 +5376,9 @@ tu_CmdBeginTransformFeedbackEXT(VkCommandBuffer commandBuffer,
+                      { .cnt = 1, .wait_cache_flush = true });
+ 
+       if (offset) {
++         /* Without a WFI, CP_REG_RMW may read a stale value. */
++         tu_cs_emit_wfi(cs);
++
+          cs->rmw(VPC_SO_BUFFER_OFFSET(CHIP, idx), {
+             .src1_add = true,
+             .src0 = 0xffffffff,
+@@ -5650,7 +5674,7 @@ tu_CmdBindPipeline(VkCommandBuffer commandBuffer,
+ 
+    vk_cmd_set_dynamic_graphics_state(&cmd->vk,
+                                      &gfx_pipeline->dynamic_state);
+-   cmd->state.program = pipeline->program;
++   cmd->state.program = &pipeline->program;
+ 
+    cmd->state.load_state = pipeline->load_state;
+    cmd->state.prim_order_gmem = pipeline->prim_order.state_gmem;
+@@ -6465,6 +6489,7 @@ tu_CmdExecuteCommands(VkCommandBuffer commandBuffer,
+    VkResult result;
+ 
+    assert(commandBufferCount > 0);
++   cmd->state.lrz_zero_clear_image = NULL;
+ 
+    /* Emit any pending flushes. */
+    if (cmd->state.pass) {
+@@ -7246,7 +7271,7 @@ tu_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
+       tu_feedback_invalidate<CHIP>(cmd);
+    }
+ 
+-   tu_lrz_begin_renderpass<CHIP>(cmd);
++   tu_lrz_begin_renderpass<CHIP>(cmd, false);
+ 
+    tu_fill_render_pass_state(&cmd->state.vk_rp,
+                              &cmd->state.vk_mv,
+@@ -7471,10 +7496,14 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+        !cmd->device->physical_device->info->props.has_lrz_dir_tracking) {
+       cmd->state.lrz.valid = false;
+    } else {
+-      if (resuming)
++      if (resuming) {
++         cmd->state.lrz_zero_clear_image = NULL;
+          tu_lrz_begin_resumed_renderpass<CHIP>(cmd);
+-      else
+-         tu_lrz_begin_renderpass<CHIP>(cmd);
++      } else {
++         tu_lrz_begin_renderpass<CHIP>(
++            cmd, !(pRenderingInfo->flags &
++                   VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT));
++      }
+    }
+ 
+    tu_renderpass_begin(cmd);
+@@ -8061,7 +8090,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
+    uint32_t dwords = 0;
+    const struct tu_push_constant_range *shared_consts =
+       compute ? &cmd->state.shaders[MESA_SHADER_COMPUTE]->const_state.push_consts :
+-      &cmd->state.program.shared_consts;
++      &cmd->state.program->shared_consts;
+ 
+    dwords = tu6_const_size(cmd, shared_consts, compute);
+ 
+@@ -8098,7 +8127,7 @@ tu_emit_consts(struct tu_cmd_buffer *cmd, bool compute)
+          tu_get_descriptors_state(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+       for (uint32_t type = MESA_SHADER_VERTEX; type <= MESA_SHADER_FRAGMENT; type++) {
+          const struct tu_program_descriptor_linkage *link =
+-            &cmd->state.program.link[type];
++            &cmd->state.program->link[type];
+          tu6_emit_per_stage_push_consts(&cs, &link->tu_const_state,
+                                         &link->const_state,
+                                         static_cast<mesa_shader_stage>(type),
+@@ -8348,7 +8377,7 @@ static uint32_t
+ fs_params_offset(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
++      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    if (const_state->num_driver_params <= IR3_DP_FS_DYNAMIC)
+@@ -8367,7 +8396,7 @@ static uint32_t
+ fs_params_size(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_FRAGMENT];
++      &cmd->state.program->link[MESA_SHADER_FRAGMENT];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    return DIV_ROUND_UP(const_state->num_driver_params - IR3_DP_FS_DYNAMIC, 4);
+@@ -8625,16 +8654,16 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+                 /* note: draw_count is 0 for indirect */
+                 uint32_t draw_count)
+ {
+-   const struct tu_program_state *program = &cmd->state.program;
++   const struct tu_program_state *program = cmd->state.program;
+    struct tu_render_pass_state *rp = &cmd->state.rp;
+ 
+    trace_start_draw(
+       &cmd->rp_trace, &cmd->draw_cs, cmd, draw_count,
+-      cmd->state.program.stage_blake3[MESA_SHADER_VERTEX],
+-      cmd->state.program.stage_blake3[MESA_SHADER_TESS_CTRL],
+-      cmd->state.program.stage_blake3[MESA_SHADER_TESS_EVAL],
+-      cmd->state.program.stage_blake3[MESA_SHADER_GEOMETRY],
+-      cmd->state.program.stage_blake3[MESA_SHADER_FRAGMENT]);
++      const_cast<char *>(cmd->state.program->stage_blake3[MESA_SHADER_VERTEX]),
++      const_cast<char *>(cmd->state.program->stage_blake3[MESA_SHADER_TESS_CTRL]),
++      const_cast<char *>(cmd->state.program->stage_blake3[MESA_SHADER_TESS_EVAL]),
++      const_cast<char *>(cmd->state.program->stage_blake3[MESA_SHADER_GEOMETRY]),
++      const_cast<char *>(cmd->state.program->stage_blake3[MESA_SHADER_FRAGMENT]));
+ 
+    /* Emit state first, because it's needed for bandwidth calculations */
+    uint32_t dynamic_draw_state_dirty = 0;
+@@ -8707,7 +8736,7 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    }
+ 
+    if (cmd->device->physical_device->info->props.has_rt_workaround &&
+-       cmd->state.program.uses_ray_intersection) {
++       cmd->state.program->uses_ray_intersection) {
+       tu_set_render_mode<CHIP>(cs, { .shader_uses_rt = true });
+    }
+ 
+@@ -8965,7 +8994,7 @@ static uint32_t
+ vs_params_offset(struct tu_cmd_buffer *cmd)
+ {
+    const struct tu_program_descriptor_linkage *link =
+-      &cmd->state.program.link[MESA_SHADER_VERTEX];
++      &cmd->state.program->link[MESA_SHADER_VERTEX];
+    const struct ir3_const_state *const_state = &link->const_state;
+ 
+    uint32_t param_offset =
+@@ -10064,6 +10093,23 @@ tu_emit_compute_driver_params(struct tu_cmd_buffer *cmd,
+    }
+ }
+ 
++/* num_groups is NULL when it is not known (Mesa 38c71656be + be1c90639d). */
++template <chip CHIP>
++static struct tu_reg_value
++tu_cs_wge_cntl(const struct tu_device *dev, const struct ir3_shader_variant *v,
++               const uint32_t *num_groups)
++{
++   enum a6xx_threadsize thrsz = v->info.double_threadsize ? THREAD128 : THREAD64;
++   enum a6xx_threadsize thrsz_cs =
++      dev->physical_device->info->props.supports_double_threadsize ? thrsz : THREAD128;
++   bool z_column_order = ir3_cs_z_column_order(v, v->local_size, num_groups);
++   unsigned tile_height = ir3_cs_wg_tile_height(v->local_size[1], z_column_order);
++   return SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0),
++                         .threadsize = thrsz_cs,
++                         .workgrouprastorderzfirsten = z_column_order,
++                         .wgtilewidth = 4, .wgtileheight = tile_height);
++}
++
+ template <chip CHIP>
+ static void
+ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10132,6 +10178,12 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+    const uint16_t *local_size = shader->variant->local_size;
+    const uint32_t *num_groups = info->blocks;
+ 
++   if (CHIP >= A7XX && cmd->device->physical_device->compiler_options.anka_cs_ubwc_tile) {
++      bool num_groups_known = !info->indirect && !info->unaligned;
++      tu_cs_emit_regs(cs, tu_cs_wge_cntl<CHIP>(cmd->device, shader->variant,
++                                               num_groups_known ? num_groups : NULL));
++   }
++
+    if (info->unaligned) {
+       assert(CHIP >= A7XX);
+ 
+@@ -10164,11 +10216,15 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+ 
+          cs->scratch_write(tu_scratch(tu_dispatch.scratch0), ~0);
+ 
+-         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_IDLE
+-          * *and* CP_WAIT_FOR_ME, which is a full pipeline stall that we don't
+-          * want, so manually wait for the CP_MEM_TO_REG write to land and
+-          * then skip waiting below with SKIP_WAIT_FOR_ME.
++         /* CP_REG_RMW and CP_REG_TO_SCRATCH implicitly do a CP_WAIT_FOR_ME
++          * and on A750 CP_WAIT_FOR_IDLE (which is a full pipeline stall) that
++          * we don't want, so manually wait for the CP_MEM_TO_REG write to land
++          * and then skip waiting below with SKIP_WAIT_FOR_ME.
++          *
++          * On A8XX, the RMWs may still read a stale SP_CS_NDRANGE_1 without a WFI.
+           */
++         if (CHIP >= A8XX)
++            tu_cs_emit_wfi(cs);
+          tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+ 
+          /* scratch0 = ((scratch0 & CS_NDRANGE_1) + -1
+@@ -10599,6 +10655,12 @@ tu_barrier(struct tu_cmd_buffer *cmd,
+ 
+          VkImageLayout old_layout = barrier->oldLayout;
+ 
++         if (image == cmd->state.lrz_zero_clear_image &&
++             (old_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
++              old_layout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
++              barrier->srcQueueFamilyIndex != barrier->dstQueueFamilyIndex))
++            cmd->state.lrz_zero_clear_image = NULL;
++
+          bool sparse_aliasing =
+             image->vk.create_flags & VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+          if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.h b/src/freedreno/vulkan/tu_cmd_buffer.h
+index 75673e8..ce6d9a8 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.h
++++ b/src/freedreno/vulkan/tu_cmd_buffer.h
+@@ -326,6 +326,8 @@ struct tu_render_pass_state
+    bool disable_gmem;
+    bool sysmem_single_prim_mode;
+    bool lrz_disable_for_next_rp;
++   bool lrz_ordered_feedback_allowed;
++   bool lrz_ordered_feedback;
+    /* Sticky for the RP duration */
+    bool lrz_write_disabled;
+ 
+@@ -496,7 +498,7 @@ struct tu_cmd_state
+ 
+    struct tu_shader *shaders[MESA_SHADER_STAGES];
+ 
+-   struct tu_program_state program;
++   const struct tu_program_state *program;
+ 
+    struct tu_render_pass_state rp;
+ 
+@@ -657,6 +659,7 @@ struct tu_cmd_state
+ 
+    bool suspending, resuming;
+ 
++   const struct tu_image *lrz_zero_clear_image;
+    struct tu_lrz_state lrz;
+ 
+    struct tu_draw_state lrz_and_depth_plane_state;
+@@ -929,6 +932,26 @@ void tu6_emit_blit_scissor(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+ 
+ void tu_disable_draw_states(struct tu_cmd_buffer *cmd, struct tu_cs *cs);
+ 
++/* A8XX has dedicated bindless invalidation registers in place of the
++ * bindless fields of SP_UPDATE_CNTL.
++ */
++template <chip CHIP>
++static inline void
++tu_emit_bindless_invalidate(struct tu_cs *cs, bool gfx, bool compute)
++{
++   if (CHIP >= A8XX) {
++      if (gfx)
++         tu_cs_emit_regs(cs, A6XX_SP_GFX_BINDLESS_INVALIDATE(1));
++      if (compute)
++         tu_cs_emit_regs(cs, A6XX_SP_CS_BINDLESS_INVALIDATE(1));
++   } else {
++      tu_cs_emit_regs(cs, SP_UPDATE_CNTL(CHIP,
++         .cs_bindless = compute ? CHIP == A6XX ? 0x1f : 0xff : 0,
++         .gfx_bindless = gfx ? CHIP == A6XX ? 0x1f : 0xff : 0,
++      ));
++   }
++}
++
+ void tu6_apply_depth_bounds_workaround(struct tu_device *device,
+                                        uint32_t *rb_depth_cntl);
+ 
+diff --git a/src/freedreno/vulkan/tu_cs.cc b/src/freedreno/vulkan/tu_cs.cc
+index a6f1562..30b834f 100644
+--- a/src/freedreno/vulkan/tu_cs.cc
++++ b/src/freedreno/vulkan/tu_cs.cc
+@@ -82,12 +82,12 @@ tu_cs_init_suballoc(struct tu_cs *cs, struct tu_device *device,
+ void
+ tu_cs_finish(struct tu_cs *cs)
+ {
+-   for (uint32_t i = 0; i < cs->read_only.bo_count; ++i) {
++   for (uint32_t i = 0; i < cs->read_only.kept_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+       tu_bo_finish(cs->device, cs->read_only.bos[i]);
+    }
+ 
+-   for (uint32_t i = 0; i < cs->read_write.bo_count; ++i) {
++   for (uint32_t i = 0; i < cs->read_write.kept_count; ++i) {
+       TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
+       tu_bo_finish(cs->device, cs->read_write.bos[i]);
+    }
+@@ -157,8 +157,24 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+ 
+    struct tu_bo_array *bos = cs->writeable ? &cs->read_write : &cs->read_only;
+ 
++   /* Reuse a BO kept across tu_cs_reset() if large enough. */
++   for (uint32_t i = bos->bo_count; i < bos->kept_count; ++i) {
++      struct tu_bo *kept_bo = bos->bos[i];
++      if (kept_bo->size < (uint64_t) size * sizeof(uint32_t))
++         continue;
++
++      bos->bos[i] = bos->bos[bos->bo_count];
++      bos->bos[bos->bo_count++] = kept_bo;
++
++      cs->start = cs->cur = cs->reserved_end =
++         static_cast<uint32_t *>(kept_bo->map);
++      cs->end = cs->start +
++                tu_sanitize_ib_size(kept_bo->size / sizeof(uint32_t));
++      return VK_SUCCESS;
++   }
++
+    /* grow cs->bos if needed */
+-   if (bos->bo_count == bos->bo_capacity) {
++   if (bos->kept_count == bos->bo_capacity) {
+       uint32_t new_capacity = MAX2(4, 2 * bos->bo_capacity);
+       struct tu_bo **new_bos = static_cast<struct tu_bo **>(
+          realloc(bos->bos, new_capacity * sizeof(struct tu_bo *)));
+@@ -190,6 +206,9 @@ tu_cs_add_bo(struct tu_cs *cs, uint32_t size)
+ 
+    TU_RMV(cmd_buffer_bo_create, cs->device, new_bo);
+ 
++   if (bos->bo_count < bos->kept_count)
++      bos->bos[bos->kept_count] = bos->bos[bos->bo_count];
++   bos->kept_count++;
+    bos->bos[bos->bo_count++] = new_bo;
+ 
+    cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(new_bo->map);
+@@ -534,6 +553,69 @@ tu_cs_reserve_space(struct tu_cs *cs, uint32_t reserved_size)
+  * Reset a command stream to its initial state.  This discards all comand
+  * packets in \a cs, but does not necessarily release all resources.
+  */
++static void
++tu_cs_reset_bos(struct tu_cs *cs, struct tu_bo_array *bos, uint32_t *cur)
++{
++   if (!bos->bo_count)
++      return;
++
++   const bool keep_bos =
++      cs->device && cs->device->physical_device->compiler_options.anka_cs_fastpath;
++
++   if (!keep_bos) {
++      struct tu_bo *last = bos->bos[bos->bo_count - 1];
++      for (uint32_t i = 0; i < bos->kept_count; ++i) {
++         if (i == bos->bo_count - 1)
++            continue;
++         TU_RMV(resource_destroy, cs->device, bos->bos[i]);
++         tu_bo_finish(cs->device, bos->bos[i]);
++      }
++      bos->bos[0] = last;
++      bos->bo_count = 1;
++      bos->kept_count = 1;
++      bos->unused_recordings = 0;
++      return;
++   }
++
++   const bool recorded =
++      bos->bo_count > 1 || cur != static_cast<uint32_t *>(bos->bos[0]->map);
++   bool free_unused = false;
++
++   if (bos->bo_count == bos->kept_count) {
++      if (recorded)
++         bos->unused_recordings = 0;
++   } else if (recorded &&
++              ++bos->unused_recordings >= TU_CS_KEPT_BO_RECORDINGS) {
++      free_unused = true;
++      bos->unused_recordings = 0;
++   }
++
++   struct tu_bo *last = bos->bos[bos->bo_count - 1];
++   bos->bos[bos->bo_count - 1] = bos->bos[0];
++   bos->bos[0] = last;
++
++   const uint64_t next_size = (uint64_t) cs->next_bo_size * sizeof(uint32_t);
++   uint32_t kept_count = 1;
++   uint64_t kept_extra_bytes = 0;
++   for (uint32_t i = 1; i < bos->kept_count; ++i) {
++      struct tu_bo *bo = bos->bos[i];
++      const bool unused = i >= bos->bo_count;
++
++      if (bo->size < next_size || (unused && free_unused) ||
++          kept_count >= TU_CS_MAX_KEPT_BOS ||
++          kept_extra_bytes + bo->size > TU_CS_MAX_KEPT_BYTES) {
++         TU_RMV(resource_destroy, cs->device, bo);
++         tu_bo_finish(cs->device, bo);
++      } else {
++         kept_extra_bytes += bo->size;
++         bos->bos[kept_count++] = bo;
++      }
++   }
++
++   bos->kept_count = kept_count;
++   bos->bo_count = 1;
++}
++
+ void
+ tu_cs_reset(struct tu_cs *cs)
+ {
+@@ -546,33 +628,19 @@ tu_cs_reset(struct tu_cs *cs)
+       return;
+    }
+ 
+-   for (uint32_t i = 0; i + 1 < cs->read_only.bo_count; ++i) {
+-      TU_RMV(resource_destroy, cs->device, cs->read_only.bos[i]);
+-      tu_bo_finish(cs->device, cs->read_only.bos[i]);
+-   }
+-
+-   for (uint32_t i = 0; i + 1 < cs->read_write.bo_count; ++i) {
+-      TU_RMV(resource_destroy, cs->device, cs->read_write.bos[i]);
+-      tu_bo_finish(cs->device, cs->read_write.bos[i]);
+-   }
+-
+    assert(!cs->writeable);
+ 
+-   if (cs->read_only.bo_count) {
+-      cs->read_only.bos[0] = cs->read_only.bos[cs->read_only.bo_count - 1];
+-      cs->read_only.bo_count = 1;
++   tu_cs_reset_bos(cs, &cs->read_only, cs->cur);
++   tu_cs_reset_bos(cs, &cs->read_write, cs->read_write.start);
+ 
++   if (cs->read_only.bo_count) {
+       cs->start = cs->cur = cs->reserved_end = static_cast<uint32_t *>(cs->read_only.bos[0]->map);
+       cs->end = cs->start + tu_sanitize_ib_size(cs->read_only.bos[0]->size /
+                                                 sizeof(uint32_t));
+    }
+ 
+-   if (cs->read_write.bo_count) {
+-      cs->read_write.bos[0] = cs->read_write.bos[cs->read_write.bo_count - 1];
+-      cs->read_write.bo_count = 1;
+-
++   if (cs->read_write.bo_count)
+       cs->read_write.start = static_cast<uint32_t *>(cs->read_write.bos[0]->map);
+-   }
+ 
+    cs->entry_count = 0;
+ }
+diff --git a/src/freedreno/vulkan/tu_cs.h b/src/freedreno/vulkan/tu_cs.h
+index 8f0d6ea..ef18d26 100644
+--- a/src/freedreno/vulkan/tu_cs.h
++++ b/src/freedreno/vulkan/tu_cs.h
+@@ -71,10 +71,19 @@ struct tu_draw_state {
+    bool writeable;
+ };
+ 
++/* A stream that keeps BOs it is not using frees them after this many
++ * recordings in a row that did not need them (ARMSX2 5f28b1d723).
++ */
++#define TU_CS_KEPT_BO_RECORDINGS 32
++#define TU_CS_MAX_KEPT_BOS 2
++#define TU_CS_MAX_KEPT_BYTES (1u << 20)
++
+ struct tu_bo_array {
+    struct tu_bo **bos;
+    uint32_t bo_count;
++   uint32_t kept_count;
+    uint32_t bo_capacity;
++   uint32_t unused_recordings;
+    uint32_t *start;
+ };
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 645c301..2c78469 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -102,6 +102,41 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
+     */
+    device->compiler_options.no_multi_pos = TU_DEBUG(NOMULTIPOS);
+    device->compiler_options.compute_round_robin = TU_DEBUG(COMPUTE_ROUND_ROBIN);
++   device->compiler_options.pfb_early_late_z =
++      debug_get_bool_option("ANKA_PFB_EARLY_LATE_Z", true);
++   device->compiler_options.ro_global_preamble =
++      debug_get_bool_option("ANKA_RO_GLOBAL_PREAMBLE", true);
++   device->compiler_options.pfb_subgroup_coalesce =
++      debug_get_bool_option("ANKA_PFB_SUBGROUP_COALESCE", true);
++   device->compiler_options.ssbo_offset_vec =
++      (device->dev_id.chip_id & 0xffffff00) == 0x44050000 &&
++      !device->compiler_options.enable_ssbo_emulation &&
++      device->info->props.max_storage_buffer_range_bytes <= INT32_MAX &&
++      debug_get_bool_option("ANKA_SSBO_OFFSET_VEC", true);
++
++   /* CAND98-TURNIP-A830-NEXT master switch (default OFF = CAND92-LRZ parity).
++    * Individual pillar switches override the master switch when explicitly set.
++    * ANKA_KGSL_IOCOHERENT_OVERRIDE stays OFF unless explicitly enabled.
++    */
++   const bool perf_pack = debug_get_bool_option("ANKA_A830_PERF_PACK", false);
++   device->compiler_options.anka_ir3_shuffle_bcast =
++      debug_get_bool_option("ANKA_IR3_SHUFFLE_BCAST", perf_pack);
++   device->compiler_options.anka_cs_ubwc_tile =
++      debug_get_bool_option("ANKA_CS_UBWC_TILE", perf_pack);
++   device->compiler_options.anka_desc_prefetch =
++      debug_get_bool_option("ANKA_A8XX_DESC_PREFETCH", perf_pack);
++   int64_t wave_pair_mode =
++      debug_get_num_option("ANKA_A8XX_ODD_WAVE_PAIR_OPT", perf_pack ? 1 : 0);
++   device->compiler_options.anka_odd_wave_pair_opt =
++      wave_pair_mode <= 0 ? 0u : (wave_pair_mode >= 2 ? 2u : 1u);
++   device->compiler_options.anka_hw_regs =
++      debug_get_bool_option("ANKA_A8XX_HW_REGS", perf_pack);
++   device->compiler_options.anka_cs_fastpath =
++      debug_get_bool_option("ANKA_CS_FASTPATH", perf_pack);
++   device->compiler_options.anka_kgsl_iocoherent_override =
++      debug_get_bool_option("ANKA_KGSL_IOCOHERENT_OVERRIDE", false);
++   device->compiler_options.anka_double_pvtmem =
++      debug_get_bool_option("ANKA_A8XX_DOUBLE_PVTMEM", false);
+ }
+ 
+ static int
+@@ -1748,6 +1783,10 @@ tu_physical_device_init(struct tu_physical_device *device,
+       device->dev_info = info;
+       device->info = &device->dev_info;
+ 
++      /* MSM has PC_CHICKEN_BITS_3 b20 set and firmware with the fix (Mesa e9532f4a05). */
++      if (!is_kgsl(instance))
++         device->dev_info.quirks.QCTDD11454083_indexed_draw_degenerate_prims = false;
++
+       device->usable_gmem_size_gmem =
+          fd6_calc_gmem_cache_offsets(&info, device->gmem_size,
+                                      &device->config_gmem,
+@@ -1795,7 +1834,11 @@ tu_physical_device_init(struct tu_physical_device *device,
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+          VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+ 
+-      if (instance->drirc.misc.override_uncached_as_cache_coherent) {
++      const bool opt_a8xx_iocoherent =
++         device->compiler_options.anka_kgsl_iocoherent_override &&
++         device->info->chip >= A8XX && is_kgsl(instance);
++      if (instance->drirc.misc.override_uncached_as_cache_coherent ||
++          opt_a8xx_iocoherent) {
+           /* Retain this memory type index to override later. */
+           device->preferred_uncached_as_cached_index = device->memory.type_count;
+       }
+@@ -3024,6 +3067,9 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+          .shared_push_consts = !TU_DEBUG(PUSH_CONSTS_PER_STAGE),
+          .uche_trap_base = physical_device->uche_trap_base,
+          .lower_draw_id = physical_device->info->chip >= A8XX,
++         .anka_ir3_shuffle_bcast = physical_device->compiler_options.anka_ir3_shuffle_bcast,
++         .anka_cs_ubwc_tile = physical_device->compiler_options.anka_cs_ubwc_tile,
++         .anka_desc_prefetch = physical_device->compiler_options.anka_desc_prefetch,
+       };
+       device->compiler = ir3_compiler_create(
+          NULL, &physical_device->dev_id, physical_device->info, &ir3_options);
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index cf48f0d..baeecfb 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -165,7 +165,20 @@ struct tu_physical_device
+       bool allow_oob_indirect_ubo_loads : 1;
+       bool no_multi_pos : 1;
+       bool compute_round_robin : 1;
+-      uint32_t padding : 27;
++      bool pfb_early_late_z : 1;
++      bool ro_global_preamble : 1;
++      bool pfb_subgroup_coalesce : 1;
++      bool ssbo_offset_vec : 1;
++      /* CAND98-TURNIP-A830-NEXT experimental switches (default 0 = CAND92-LRZ parity). */
++      bool anka_ir3_shuffle_bcast : 1;
++      bool anka_cs_ubwc_tile : 1;
++      bool anka_desc_prefetch : 1;
++      uint32_t anka_odd_wave_pair_opt : 2;
++      bool anka_hw_regs : 1;
++      bool anka_cs_fastpath : 1;
++      bool anka_kgsl_iocoherent_override : 1;
++      bool anka_double_pvtmem : 1;
++      uint32_t padding : 14;
+    } compiler_options;
+ 
+    struct {
+diff --git a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+index 27f035f..6e72ffa 100644
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -57,6 +57,9 @@ struct tu_bo {
+     * export file descriptor.
+     */
+    int shared_fd;
++
++   /* Virtual BO the GPU accesses this BO through, or 0 if none. */
++   uint32_t alias_handle;
+ #endif
+ 
+    bool implicit_sync : 1;
+diff --git a/src/freedreno/vulkan/tu_knl_kgsl.cc b/src/freedreno/vulkan/tu_knl_kgsl.cc
+index 68a684b..95f1baa 100644
+--- a/src/freedreno/vulkan/tu_knl_kgsl.cc
++++ b/src/freedreno/vulkan/tu_knl_kgsl.cc
+@@ -53,10 +53,16 @@ kgsl_submitqueue_new(struct tu_device *dev, struct tu_queue *queue)
+    struct kgsl_drawctxt_create req = {
+       .flags = KGSL_CONTEXT_SAVE_GMEM |
+               KGSL_CONTEXT_NO_GMEM_ALLOC |
+-              KGSL_CONTEXT_PREAMBLE,
++              KGSL_CONTEXT_PREAMBLE |
++              (dev->physical_device->compiler_options.anka_hw_regs
++                  ? KGSL_CONTEXT_PWR_CONSTRAINT : 0),
+    };
+ 
+    int ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
++   if (ret && (req.flags & KGSL_CONTEXT_PWR_CONSTRAINT)) {
++      req.flags &= ~KGSL_CONTEXT_PWR_CONSTRAINT;
++      ret = safe_ioctl(dev->physical_device->local_fd, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
++   }
+    if (ret)
+       return ret;
+ 
+@@ -282,6 +288,95 @@ kgsl_align_flag(uint64_t align)
+    return 0;
+ }
+ 
++/* On A8XX, freeing IB memory with a plain GPUMEM_FREE_ID leads to GPU hangs,
++ * even when the GPU is idle. Fetching IBs through a virtual BO alias whose
++ * range is unbound before the memory is freed avoids them.
++ */
++static bool
++kgsl_bo_needs_alias(struct tu_device *dev, enum tu_bo_alloc_flags flags)
++{
++   return (flags & TU_BO_ALLOC_NO_32B_ROLLOVER) &&
++          dev->physical_device->has_sparse &&
++          dev->physical_device->info->chip >= A8XX;
++}
++
++static VkResult
++kgsl_bo_create_alias(struct tu_device *dev, struct tu_bo *bo, uint64_t align)
++{
++   int fd = dev->physical_device->local_fd;
++
++   struct kgsl_gpuobj_alloc alloc = {
++      .size = bo->size,
++      .flags = KGSL_MEMFLAGS_VBO | KGSL_MEMFLAGS_VBO_NO_MAP_ZERO |
++               kgsl_align_flag(align),
++   };
++
++   if (safe_ioctl(fd, IOCTL_KGSL_GPUOBJ_ALLOC, &alloc)) {
++      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                       "GPUOBJ_ALLOC failed (%s)", strerror(errno));
++   }
++
++   struct kgsl_gpumem_get_info info = {
++      .id = alloc.id,
++   };
++
++   struct kgsl_gpumem_bind_range range = {
++      .length = bo->size,
++      .child_id = bo->gem_handle,
++      .op = KGSL_GPUMEM_RANGE_OP_BIND,
++   };
++
++   struct kgsl_gpumem_bind_ranges bind = {
++      .ranges = (uint64_t)(uintptr_t)&range,
++      .ranges_nents = 1,
++      .ranges_size = sizeof(range),
++      .id = alloc.id,
++   };
++
++   if (safe_ioctl(fd, IOCTL_KGSL_GPUMEM_GET_INFO, &info) ||
++       safe_ioctl(fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &bind)) {
++      VkResult result =
++         vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
++                   "binding IB alias failed (%s)", strerror(errno));
++
++      struct kgsl_gpumem_free_id req = {
++         .id = alloc.id,
++      };
++      safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
++      return result;
++   }
++
++   bo->alias_handle = alloc.id;
++   bo->iova = info.gpuaddr;
++   return VK_SUCCESS;
++}
++
++static void
++kgsl_bo_destroy_alias(struct tu_device *dev, struct tu_bo *bo)
++{
++   int fd = dev->physical_device->local_fd;
++
++   struct kgsl_gpumem_bind_range range = {
++      .length = bo->size,
++      .child_id = bo->gem_handle,
++      .op = KGSL_GPUMEM_RANGE_OP_UNBIND,
++   };
++
++   struct kgsl_gpumem_bind_ranges unbind = {
++      .ranges = (uint64_t)(uintptr_t)&range,
++      .ranges_nents = 1,
++      .ranges_size = sizeof(range),
++      .id = bo->alias_handle,
++   };
++
++   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_BIND_RANGES, &unbind);
++
++   struct kgsl_gpumem_free_id req = {
++      .id = bo->alias_handle,
++   };
++   safe_ioctl(fd, IOCTL_KGSL_GPUMEM_FREE_ID, &req);
++}
++
+ static VkResult
+ kgsl_bo_init(struct tu_device *dev,
+              struct vk_object_base *base,
+@@ -373,6 +468,10 @@ kgsl_bo_init(struct tu_device *dev,
+       result = kgsl_sparse_vma_map(dev, lazy_vma, bo, 0);
+    } else if (flags & TU_BO_ALLOC_REPLAYABLE) {
+       result = kgsl_bo_user_map(dev, bo, client_iova);
++   } else if (kgsl_bo_needs_alias(dev, flags)) {
++      result = kgsl_bo_create_alias(dev, bo, align);
++      if (result != VK_SUCCESS)
++         kgsl_bo_finish(dev, bo);
+    }
+ 
+    if (result != VK_SUCCESS)
+@@ -516,6 +615,9 @@ kgsl_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ 
+    TU_RMV(bo_destroy, dev, bo);
+ 
++   if (bo->alias_handle)
++      kgsl_bo_destroy_alias(dev, bo);
++
+    struct kgsl_gpumem_free_id req = {
+       .id = bo->gem_handle
+    };
+diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
+index 1ae27c2..877c423 100644
+--- a/src/freedreno/vulkan/tu_lrz.cc
++++ b/src/freedreno/vulkan/tu_lrz.cc
+@@ -7,6 +7,7 @@
+ 
+ #include "common/freedreno_gpu_event.h"
+ #include "common/freedreno_lrz.h"
++#include "util/u_debug.h"
+ #include "tu_clear_blit.h"
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+@@ -204,7 +205,10 @@ tu_lrz_emit_force_disable_for_rp(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    cmd->state.rp.lrz_disable_for_next_rp = true;
+ 
+    if (CHIP >= A7XX) {
+-      const struct tu_reg_value reg = GRAS_SC_BIN_CNTL(CHIP, .force_lrz_dis = true);
++      const struct tu_reg_value reg = GRAS_SC_BIN_CNTL(
++         CHIP, .force_lrz_dis = true,
++         .force_bi_dir_lrz_disable =
++            CHIP >= A8XX && cmd->device->physical_device->compiler_options.anka_hw_regs);
+ 
+       cs->rmw(reg, { .src0 = ~0u, .src1 = reg.value });
+    } else {
+@@ -409,11 +413,49 @@ tu_lrz_begin_resumed_renderpass(struct tu_cmd_buffer *cmd)
+ }
+ TU_GENX(tu_lrz_begin_resumed_renderpass);
+ 
++DEBUG_GET_ONCE_BOOL_OPTION(anka_lrz_ordered_feedback, "ANKA_LRZ_ORDERED_FEEDBACK", false)
++
++static bool
++tu_lrz_can_seed_ordered_feedback(const struct tu_cmd_buffer *cmd,
++                                 const struct tu_image *cleared)
++{
++   const struct tu_lrz_state &lrz = cmd->state.lrz;
++   const struct tu_render_pass *pass = cmd->state.pass;
++   const struct tu_tiling_config *tiling = cmd->state.tiling;
++   const VkRect2D &area = cmd->state.render_areas[0];
++
++   if (!cleared || !lrz.valid || !lrz.fast_clear || !lrz.gpu_dir_tracking ||
++       !lrz.reuse_previous_state || !lrz.store || pass->has_fdm ||
++       pass->subpass_count != 1 || pass->attachment_count != 1 ||
++       cmd->state.subpass->color_count ||
++       cmd->state.subpass->samples != VK_SAMPLE_COUNT_1_BIT ||
++       cmd->state.per_layer_render_area ||
++       cmd->state.subpass->custom_resolve || cmd->state.subpass->resolve_count ||
++       cmd->state.subpass->unresolve_count || cmd->state.subpass->multiview_mask ||
++       cmd->state.suspending || cmd->state.resuming ||
++       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
++       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) ||
++       !tiling || !tiling->possible ||
++       tiling->vsc.tile_count.width != 1 || tiling->vsc.tile_count.height != 1)
++      return false;
++
++   const struct tu_image_view *view = lrz.image_view;
++   return view->image == cleared && view->vk.base_mip_level == 0 &&
++          view->vk.level_count == 1 && view->vk.base_array_layer == 0 &&
++          view->vk.layer_count == 1 && (view->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) &&
++          cmd->state.framebuffer->layers == 1 &&
++          area.offset.x == 0 && area.offset.y == 0 &&
++          area.extent.width == view->vk.extent.width &&
++          area.extent.height == view->vk.extent.height;
++}
++
+ template <chip CHIP>
+ void
+-tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd)
++tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd, bool inline_dynamic)
+ {
+    const struct tu_render_pass *pass = cmd->state.pass;
++   const struct tu_image *cleared = cmd->state.lrz_zero_clear_image;
++   cmd->state.lrz_zero_clear_image = NULL;
+ 
+    cmd->state.rp.lrz_write_disabled = false;
+    cmd->state.rp.lrz_disable_reason = NULL;
+@@ -484,6 +526,9 @@ tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd)
+     /* Track LRZ valid state */
+    tu_lrz_begin_resumed_renderpass<CHIP>(cmd);
+ 
++   cmd->state.rp.lrz_ordered_feedback_allowed =
++      CHIP == A8XX && inline_dynamic && tu_lrz_can_seed_ordered_feedback(cmd, cleared);
++
+    if (!cmd->state.lrz.valid_at_start) {
+       tu6_write_lrz_cntl<CHIP>(cmd, &cmd->cs, {});
+       tu6_emit_lrz_buffer<CHIP>(&cmd->cs, NULL);
+@@ -840,18 +885,24 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+           */
+          if (lrz->fast_clear)
+             tu_cs_emit_regs(cs, GRAS_LRZ_DEPTH_CLEAR(CHIP, lrz->depth_clear_value.depthStencil.depth));
+-      } else {
++      } else if constexpr (CHIP >= A7XX) {
+          /* To workaround the same HW errata as above, but where we don't know
+           * the clear value, copy the clear value from memory to the register.
+           * This is tricky because there are two and we have to select the
+           * right one using CP_COND_EXEC.
+           */
++         using LRZFC = fd_lrzfc_layout<CHIP>;
++         static_assert(offsetof(fd_lrzfc_layout<A7XX>, buffer[0].depth_clear_val) == 0x838);
++         static_assert(offsetof(fd_lrzfc_layout<A7XX>, buffer[1].depth_clear_val) == 0x878);
++         static_assert(offsetof(fd_lrzfc_layout<A7XX>, br_cur_buffer) == 0x8c0);
++         static_assert(offsetof(fd_lrzfc_layout<A8XX>, buffer[0].depth_clear_val) == 0x2038);
++         static_assert(offsetof(fd_lrzfc_layout<A8XX>, buffer[1].depth_clear_val) == 0x2438);
++         static_assert(offsetof(fd_lrzfc_layout<A8XX>, br_cur_buffer) == 0x2c00);
+          const unsigned if_dwords = 4, else_dwords = if_dwords;
+          uint64_t lrz_fc_iova =
+             lrz->image_view->image->iova + lrz->image_view->image->lrz_layout.lrz_fc_offset;
+-         // FIXME hard-coding A7XX here and below is wrong!
+          uint64_t br_cur_buffer_iova =
+-            lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, br_cur_buffer);
++            lrz_fc_iova + offsetof(LRZFC, br_cur_buffer);
+ 
+          /* Make sure the value is written to memory. */
+          tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_CLEAN);
+@@ -867,13 +918,13 @@ tu_lrz_before_sysmem_br(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+          tu_cs_emit(cs, if_dwords + 1);
+          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[1].depth_clear_val */
+          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
+-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[1].depth_clear_val));
++                        lrz_fc_iova + offsetof(LRZFC, buffer[1].depth_clear_val));
+ 
+          /* } else { */
+          tu_cs_emit_pkt7(cs, CP_NOP, else_dwords);
+          /*    GRAS_LRZ_DEPTH_CLEAR = lrz_fc->buffer[0].depth_clear_val */
+          cs->mem_to_reg(GRAS_LRZ_DEPTH_CLEAR(CHIP),
+-                        lrz_fc_iova + offsetof(fd_lrzfc_layout<A7XX>, buffer[0].depth_clear_val));
++                        lrz_fc_iova + offsetof(LRZFC, buffer[0].depth_clear_val));
+          /* } */
+       }
+    }
+@@ -929,6 +980,9 @@ tu_lrz_tiling_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+    } else {
+       tu_emit_event_write<CHIP>(cmd, cs, FD_LRZ_FLUSH);
+    }
++
++   if (CHIP >= A8XX && cmd->device->physical_device->compiler_options.anka_hw_regs)
++      tu6_write_lrz_cntl<CHIP>(cmd, cs, {});
+ }
+ TU_GENX(tu_lrz_tiling_end);
+ 
+@@ -986,6 +1040,8 @@ void
+ tu_disable_lrz(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+                struct tu_image *image)
+ {
++   if (cmd->state.lrz_zero_clear_image == image)
++      cmd->state.lrz_zero_clear_image = NULL;
+    if (!cmd->device->physical_device->info->props.has_lrz_dir_tracking)
+       return;
+ 
+@@ -1072,6 +1128,8 @@ tu_lrz_clear_depth_image(struct tu_cmd_buffer *cmd,
+ 
+    if (!range)
+       return;
++   if (cmd->state.lrz_zero_clear_image == image)
++      cmd->state.lrz_zero_clear_image = NULL;
+ 
+    bool fast_clear = image->lrz_layout.lrz_fc_size &&
+                      tu_lrzfc_depth_supported<CHIP>(pDepthStencil->depth) &&
+@@ -1088,6 +1146,26 @@ tu_lrz_clear_depth_image(struct tu_cmd_buffer *cmd,
+    tu_lrz_clear<CHIP>(cmd, &cmd->cs, image,
+                       reinterpret_cast<const VkClearValue *>(pDepthStencil), fast_clear);
+    tu_emit_event_write<CHIP>(cmd, &cmd->cs, FD_LRZ_FLUSH);
++
++   /* Only a real, full reverse-Z clear of an unaliased single slice can
++    * seed this experiment. The token is local to command recording.
++    */
++   const auto *pdev = cmd->device->physical_device;
++   if (CHIP == A8XX && fast_clear && rangeCount == 1 &&
++       debug_get_option_anka_lrz_ordered_feedback() &&
++       (pdev->dev_id.chip_id & 0xffffff00) == 0x44050000 &&
++       pdev->info->props.has_lrz_feedback && pDepthStencil->depth == 0.0f &&
++       image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
++       image->vk.image_type == VK_IMAGE_TYPE_2D && image->vk.samples == 1 &&
++       image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
++       !(image->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
++                                 VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
++                                 VK_IMAGE_CREATE_FRAGMENT_DENSITY_MAP_OFFSET_BIT_EXT)) &&
++       !image->vk.external_handle_types &&
++       (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) && range->baseMipLevel == 0 &&
++       range->baseArrayLayer == 0) {
++      cmd->state.lrz_zero_clear_image = image;
++   }
+ }
+ TU_GENX(tu_lrz_clear_depth_image);
+ 
+@@ -1385,7 +1463,31 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+       cmd->state.lrz.force_late_z = false;
+    }
+ 
+-   if (disable_lrz_due_to_fs) {
++   /* This writer can only raise the actual depth relative to the preceding
++    * zero clear. Skip its LRZ test and feedback. The binner cannot consume
++    * or build LRZ for this renderpass, so subsequent BR feedback cannot erase
++    * the effect of an earlier stencil operation.
++    */
++   const bool keep_clear_seed =
++      cmd->state.rp.lrz_ordered_feedback_allowed &&
++      !cmd->state.rp.lrz_ordered_feedback && !cmd->state.rp.lrz_write_disabled &&
++      !cmd->state.rp.lrz_stencil_tag.has_depth_dependent_stencil_write &&
++      cmd->state.lrz.prev_direction == TU_LRZ_UNKNOWN &&
++      disable_lrz_due_to_fs && z_write_enable &&
++      depth_compare_op == VK_COMPARE_OP_GREATER_OR_EQUAL &&
++      fs->variant->writes_pos && !fs->variant->fs.early_fragment_tests &&
++      !(fs->fs.lrz.status & TU_LRZ_FORCE_DISABLE_LRZ) &&
++      !cmd->vk.dynamic_graphics_state.ds.stencil.test_enable;
++
++   if (keep_clear_seed) {
++      cmd->state.rp.lrz_ordered_feedback = true;
++      /* Carry requires evidence that BR actually published GE into the
++       * active bank. A recorded writer alone is insufficient here.
++       */
++      cmd->state.rp.lrz_disable_for_next_rp = true;
++      temporary_disable_lrz = true;
++      perf_debug(cmd->device, "CAND92: ordered LRZ feedback from zero clear");
++   } else if (disable_lrz_due_to_fs) {
+       if (cmd->state.lrz.prev_direction != TU_LRZ_UNKNOWN || !cmd->state.lrz.gpu_dir_tracking) {
+          perf_debug(cmd->device, "Skipping LRZ due to FS");
+          temporary_disable_lrz = true;
+@@ -1542,7 +1644,11 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+       cmd->state.lrz.color_written_with_z_test = true;
+    }
+ 
+-   tu_lrz_track_stencil_tag_state(cmd, a);
++   /* The skipped seed draw has already run in BR before later stencil
++    * tags. All subsequent draws still use the standard stencil guards.
++    */
++   if (!keep_clear_seed)
++      tu_lrz_track_stencil_tag_state(cmd, a);
+ 
+    if (cmd->state.rp.lrz_write_disabled)
+       gras_lrz_cntl.lrz_write = false;
+@@ -1556,6 +1662,9 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
+ 
+    if (cmd->state.lrz.enabled && gras_lrz_cntl.lrz_write &&
+        cmd->state.lrz.prev_direction != TU_LRZ_UNKNOWN) {
++      if (cmd->state.rp.lrz_ordered_feedback && !cmd->state.lrz.gpu_dir_set)
++         perf_debug(cmd->device, "CAND92: BR LRZ test/write recorded at draw %u",
++                    cmd->state.rp.drawcall_count);
+       cmd->state.lrz.gpu_dir_set = true;
+    }
+ 
+diff --git a/src/freedreno/vulkan/tu_lrz.h b/src/freedreno/vulkan/tu_lrz.h
+index c475655..3245e88 100644
+--- a/src/freedreno/vulkan/tu_lrz.h
++++ b/src/freedreno/vulkan/tu_lrz.h
+@@ -74,7 +74,7 @@ tu_lrz_clear_depth_image(struct tu_cmd_buffer *cmd,
+ 
+ template <chip CHIP>
+ void
+-tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd);
++tu_lrz_begin_renderpass(struct tu_cmd_buffer *cmd, bool inline_dynamic);
+ 
+ template <chip CHIP>
+ void
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 5b5dbab..b5edae2 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -71,7 +71,9 @@ tu6_load_state_size(struct tu_pipeline *pipeline,
+          VkShaderStageFlags stages = pipeline->active_stages & binding->shader_stages;
+          unsigned stage_count = util_bitcount(stages);
+ 
+-         if (!binding->array_size)
++         if (!binding->array_size ||
++             (j == set_layout->binding_count - 1 &&
++              set_layout->has_variable_descriptors))
+             continue;
+ 
+          switch (binding->type) {
+@@ -1484,12 +1486,17 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
+          size += TU6_EMIT_VERTEX_INPUT_MAX_DWORDS;
+       }
+ 
+-      if (set_combined_state(builder, pipeline,
++      const bool need_load_state =
++         dev->physical_device->info->chip == A6XX ||
++         !dev->physical_device->compiler_options.anka_cs_fastpath;
++      if (need_load_state &&
++          set_combined_state(builder, pipeline,
+                              VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+                              VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)) {
+          size += tu6_load_state_size(pipeline, layout);
+       }
+-   } else {
++   } else if (dev->physical_device->info->chip == A6XX ||
++              !dev->physical_device->compiler_options.anka_cs_fastpath) {
+       size += tu6_load_state_size(pipeline, layout);
+    }
+ 
+@@ -1517,6 +1524,23 @@ tu_pipeline_allocate_cs(struct tu_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++static void
++tu_pipeline_trim_cs(struct tu_device *dev, struct tu_pipeline *pipeline)
++{
++   if (!dev->physical_device->compiler_options.anka_cs_fastpath ||
++       unlikely(dev->vk.memory_trace_data.is_enabled) ||
++       pipeline->cs.status != VK_SUCCESS || !pipeline->bo.bo)
++      return;
++
++   uint32_t *start = static_cast<uint32_t *>(tu_suballoc_bo_map(&pipeline->bo));
++   uint32_t used = (pipeline->cs.cur - start) * sizeof(uint32_t);
++   pipeline->cs.end = pipeline->cs.cur;
++
++   mtx_lock(&dev->pipeline_mutex);
++   tu_suballoc_bo_trim(&dev->pipeline_suballoc, &pipeline->bo, used);
++   mtx_unlock(&dev->pipeline_mutex);
++}
++
+ static void
+ tu_append_executable(struct tu_pipeline *pipeline,
+                      const struct ir3_shader_variant *variant,
+@@ -1970,6 +1994,7 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+    if (!executable_info) {
+       cache_hit = true;
+       bool application_cache_hit = true;
++      bool stage_application_cache_hit[ARRAY_SIZE(nir)] = { false };
+ 
+       unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];
+       memcpy(shader_blake3, pipeline_blake3, sizeof(pipeline_blake3));
+@@ -1984,10 +2009,18 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+                                         sizeof(shader_blake3),
+                                         &shader_application_cache_hit);
+             if (!shaders[stage]) {
++               /* A miss: the shaders are compiled, so the pipeline did not
++                * come from the application's cache either. Breaking out
++                * before clearing this left the pipeline feedback reporting
++                * APPLICATION_PIPELINE_CACHE_HIT for a pipeline whose stages
++                * missed from the first one on.
++                */
+                cache_hit = false;
++               application_cache_hit = false;
+                break;
+             }
+             application_cache_hit &= shader_application_cache_hit;
++            stage_application_cache_hit[stage] = shader_application_cache_hit;
+          }
+       }
+ 
+@@ -2012,6 +2045,25 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
+          pipeline_feedback.flags |=
+             VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+       }
++
++      /* On a hit nothing is compiled, so tu_compile_shaders does not fill
++       * the stage feedback: report each stage that came from a cache, and
++       * whether it was the application's.
++       */
++      if (cache_hit) {
++         for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < ARRAY_SIZE(nir);
++              stage = static_cast<mesa_shader_stage>(stage + 1)) {
++            if (!stage_infos[stage] && !nir[stage])
++               continue;
++            stage_feedbacks[stage].flags =
++               VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
++            if (stage_application_cache_hit[stage] &&
++                builder->cache != builder->device->mem_cache) {
++               stage_feedbacks[stage].flags |=
++                  VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
++            }
++         }
++      }
+    }
+ 
+    if (!cache_hit) {
+@@ -2366,6 +2418,9 @@ tu_emit_program_state(struct tu_cs *sub_cs,
+                               &shaders[i]->const_state,
+                               variants[i]);
+ 
++      if (shaders[i]->const_state.num_bindless_base_addresses)
++         prog->uses_bindless_base_addrs = true;
++
+       struct tu_push_constant_range *push_consts =
+          &shaders[i]->const_state.push_consts;
+       if (push_consts->type == IR3_PUSH_CONSTS_SHARED ||
+@@ -2854,7 +2909,7 @@ tu6_emit_viewport_fdm(struct tu_cs *cs, struct tu_cmd_buffer *cmd,
+    tu_create_fdm_bin_patchpoint(cmd, cs, size, TU_FDM_NONE,
+                                 fdm_apply_viewports, state);
+    cmd->state.rp.shared_viewport |= !cmd->state.per_view_viewport &&
+-      !cmd->state.program.per_layer_viewport;
++      !cmd->state.program->per_layer_viewport;
+ }
+ 
+ static const enum mesa_vk_dynamic_graphics_state tu_scissor_state[] = {
+@@ -3306,7 +3361,7 @@ tu6_blend_size(struct tu_device *dev,
+ {
+    unsigned num_rts = alpha_to_coverage_enable ?
+       MAX2(cb->attachment_count, 1) : cb->attachment_count;
+-   return 8 + 5 * num_rts;
++   return 8 + (CHIP >= A8XX && dev->physical_device->compiler_options.anka_hw_regs ? 2 : 0) + 5 * num_rts;
+ }
+ 
+ template <chip CHIP>
+@@ -3375,6 +3430,7 @@ tu6_emit_blend(struct tu_cs *cs,
+                                           .sample_mask = sample_mask));
+ 
+    unsigned num_remapped_rts = 0;
++   uint32_t lrz_color_comp_mask = 0;
+    for (unsigned i = 0; i < num_rts; i++) {
+       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+          continue;
+@@ -3382,6 +3438,8 @@ tu6_emit_blend(struct tu_cs *cs,
+       num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
+       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
++         if (CHIP >= A8XX && remapped_idx < 8)
++            lrz_color_comp_mask |= (att->write_mask & 0xf) << (remapped_idx * 4);
+          const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
+          const enum adreno_rb_blend_factor src_color_factor =
+             tu6_blend_factor(static_cast<VkBlendFactor>(att->src_color_blend_factor));
+@@ -3434,6 +3492,8 @@ tu6_emit_blend(struct tu_cs *cs,
+    }
+    tu_cs_emit_regs(cs, A6XX_SP_PS_MRT_CNTL(.mrt = num_remapped_rts));
+    tu_cs_emit_regs(cs, A6XX_RB_PS_MRT_CNTL(.mrt = num_remapped_rts));
++   if (CHIP >= A8XX && cs->device->physical_device->compiler_options.anka_hw_regs)
++      tu_cs_emit_regs(cs, GRAS_LRZ_COLOR_COMP_MASK(CHIP, .dword = lrz_color_comp_mask));
+ }
+ 
+ static const enum mesa_vk_dynamic_graphics_state tu_blend_constants_state[] = {
+@@ -3545,8 +3605,15 @@ tu6_emit_rast(struct tu_cs *cs,
+ 
+    tu_cs_emit_regs(cs, VPC_RAST_CNTL(CHIP, polygon_mode));
+ 
++   enum a6xx_polygon_mode pc_polygon_mode = polygon_mode;
++   if (CHIP == A8XX && pc_polygon_mode == POLYMODE6_TRIANGLES &&
++       cs->device->physical_device->compiler_options.anka_hw_regs &&
++       FD_QUIRK(cs->device->physical_device->info,
++                QCTDD11454083_indexed_draw_degenerate_prims))
++      pc_polygon_mode = POLYMODE6_LINES;
++
+    tu_cs_emit_regs(cs,
+-                   PC_DGEN_RAST_CNTL(CHIP, polygon_mode));
++                   PC_DGEN_RAST_CNTL(CHIP, pc_polygon_mode));
+ 
+    if (CHIP >= A8XX)
+       tu_cs_emit_regs(cs, GRAS_RAST_CNTL(CHIP, polygon_mode));
+@@ -4339,8 +4406,8 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+                cmd->state.dirty & (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_SHADING_RATE),
+                &cmd->vk.dynamic_graphics_state.fsr,
+                cmd->state.subpass->fsr_attachment != VK_ATTACHMENT_UNUSED,
+-               cmd->state.program.writes_shading_rate,
+-               cmd->state.program.reads_shading_rate);
++               cmd->state.program->writes_shading_rate,
++               cmd->state.program->reads_shading_rate);
+    }
+    /* For SW multiview (no HW multiview), don't enable HW multiview
+     * registers -- the driver handles multiview via draw duplication.
+@@ -4373,7 +4440,7 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+                    cmd->state.shaders[MESA_SHADER_VERTEX],
+                    cmd->state.shaders[MESA_SHADER_TESS_CTRL],
+                    cmd->state.shaders[MESA_SHADER_TESS_EVAL],
+-                   &cmd->state.program,
++                   cmd->state.program,
+                    cmd->vk.dynamic_graphics_state.ts.patch_control_points);
+    if (!cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
+       DRAW_STATE_COND(prim_mode_sysmem,
+@@ -4644,6 +4711,7 @@ tu_pipeline_builder_build(struct tu_pipeline_builder *builder,
+    }
+ 
+    tu_pipeline_builder_emit_state<CHIP>(builder, *pipeline);
++   tu_pipeline_trim_cs(builder->device, *pipeline);
+ 
+    if ((*pipeline)->type == TU_PIPELINE_GRAPHICS_LIB) {
+       struct tu_graphics_lib_pipeline *library =
+@@ -5096,6 +5164,7 @@ tu_compute_pipeline_create(VkDevice device,
+    if (CHIP == A6XX) {
+       tu6_emit_load_state(dev, &pipeline->base, layout);
+    }
++   tu_pipeline_trim_cs(dev, &pipeline->base);
+ 
+    tu_append_executable(&pipeline->base, v, nir_initial_disasm);
+ 
+diff --git a/src/freedreno/vulkan/tu_pipeline.h b/src/freedreno/vulkan/tu_pipeline.h
+index 791a4fc..f9b4c7c 100644
+--- a/src/freedreno/vulkan/tu_pipeline.h
++++ b/src/freedreno/vulkan/tu_pipeline.h
+@@ -114,6 +114,11 @@ struct tu_program_state
+ 
+       unsigned dynamic_descriptor_offsets[MAX_SETS];
+ 
++      /* Whether any shader reads the descriptor set base addresses from
++       * consts, so the consts have to be re-emitted when sets change.
++       */
++      bool uses_bindless_base_addrs;
++
+       /* With FDM, we control the fragment area by overriding the viewport and
+        * scsissor. In order to have different areas for different views, we
+        * need to have a viewport/scissor per FDM layer. There are various
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 103790a..8f6d0e0 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -194,6 +194,457 @@ tu_nir_lower_softfloat64(struct tu_device *dev, nir_shader *nir)
+    ir3_optimize_loop(dev->compiler, &optimize_options, nir);
+ }
+ 
++/* Returns true if deref traces cleanly to Anka's PFB SSBO (set=2, binding=0, idx=0).
++ * If array_idx_out != NULL and deref is a deref_array, returns the element index SSA def.
++ * If base_deref_out != NULL, returns the parent deref_struct/cast right above the array index.
++ */
++static bool
++tu_deref_is_pfb_ssbo(nir_deref_instr *d,
++                     nir_def **array_idx_out,
++                     nir_deref_instr **array_parent_out)
++{
++   nir_def *idx = NULL;
++   nir_deref_instr *arr_parent = NULL;
++
++   if (d && (d->deref_type == nir_deref_type_array ||
++             d->deref_type == nir_deref_type_ptr_as_array)) {
++      idx = d->arr.index.ssa;
++      arr_parent = nir_deref_instr_parent(d);
++   }
++
++   while (d && d->deref_type != nir_deref_type_cast) {
++      if (d->deref_type != nir_deref_type_struct &&
++          d->deref_type != nir_deref_type_array &&
++          d->deref_type != nir_deref_type_ptr_as_array)
++         return false;
++      d = nir_deref_instr_parent(d);
++   }
++   if (!d || d->deref_type != nir_deref_type_cast ||
++       d->modes != nir_var_mem_ssbo)
++      return false;
++
++   nir_instr *ld_instr = nir_def_instr(d->parent.ssa);
++   if (!ld_instr || ld_instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *ld = nir_instr_as_intrinsic(ld_instr);
++   if (ld->intrinsic != nir_intrinsic_load_vulkan_descriptor ||
++       nir_intrinsic_desc_type(ld) != nir_descriptor_type_storage_buffer)
++      return false;
++
++   nir_instr *res_instr = nir_def_instr(ld->src[0].ssa);
++   if (!res_instr || res_instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *res = nir_instr_as_intrinsic(res_instr);
++   if (res->intrinsic != nir_intrinsic_vulkan_resource_index ||
++       nir_intrinsic_desc_type(res) != nir_descriptor_type_storage_buffer ||
++       nir_intrinsic_desc_set(res) != 2 ||
++       nir_intrinsic_binding(res) != 0 ||
++       !nir_src_is_const(res->src[0]) ||
++       nir_src_as_uint(res->src[0]) != 0)
++      return false;
++
++   if (array_idx_out)
++      *array_idx_out = idx;
++   if (array_parent_out)
++      *array_parent_out = arr_parent;
++   return true;
++}
++
++static bool
++tu_fs_is_pfb_only_writes(const nir_shader *nir)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
++       !nir->info.writes_memory ||
++       !nir->info.fs.uses_discard ||
++       nir->info.fs.early_fragment_tests ||
++       nir->info.fs.early_and_late_fragment_tests ||
++       nir->info.fs.post_depth_coverage)
++      return false;
++
++   if (nir->info.outputs_written &
++       (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
++        BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK) |
++        BITFIELD64_BIT(FRAG_RESULT_STENCIL)))
++      return false;
++
++   unsigned pfb_writes = 0;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               return false;
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (!nir_intrinsic_writes_external_memory(intr))
++               continue;
++
++            if (intr->intrinsic != nir_intrinsic_deref_atomic ||
++                nir_intrinsic_atomic_op(intr) != nir_atomic_op_ior)
++               return false;
++
++            nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
++            if (!tu_deref_is_pfb_ssbo(d, NULL, NULL))
++               return false;
++
++            pfb_writes++;
++         }
++      }
++   }
++
++   return pfb_writes > 0;
++}
++
++/* Returns true if the shader has ZERO writes to global memory (PhysicalStorageBuffer)
++ * or non-PFB SSBOs, and ZERO calls, and has at least one global-memory deref load.
++ * Image writes (VkImage) are disjoint from VkBuffer/BDA guest pools; to be strictly
++ * conservative, we also reject image writes unless zero external non-PFB writes exist.
++ */
++static bool
++tu_shader_has_ro_global_memory(const nir_shader *nir)
++{
++   bool has_global_load = false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type == nir_instr_type_call)
++               return false;
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_load_deref) {
++               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
++               if (d && (d->modes & nir_var_mem_global))
++                  has_global_load = true;
++               continue;
++            }
++            if (intr->intrinsic == nir_intrinsic_load_global ||
++                intr->intrinsic == nir_intrinsic_load_global_offset) {
++               has_global_load = true;
++               continue;
++            }
++
++            if (!nir_intrinsic_writes_external_memory(intr))
++               continue;
++
++            /* Only allow verified PFB set=2 binding=0 atomicOr as external write */
++            if (intr->intrinsic == nir_intrinsic_deref_atomic &&
++                nir_intrinsic_atomic_op(intr) == nir_atomic_op_ior) {
++               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
++               if (tu_deref_is_pfb_ssbo(d, NULL, NULL))
++                  continue;
++            }
++            return false;
++         }
++      }
++   }
++
++   return has_global_load;
++}
++
++static bool
++tu_nir_mark_ro_global_loads(nir_shader *nir)
++{
++   bool progress = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_load_global ||
++                intr->intrinsic == nir_intrinsic_load_global_offset ||
++                intr->intrinsic == nir_intrinsic_load_global_constant) {
++               enum gl_access_qualifier acc = nir_intrinsic_access(intr);
++               if (acc & (ACCESS_VOLATILE | ACCESS_COHERENT))
++                  continue;
++               enum gl_access_qualifier want = (enum gl_access_qualifier)(
++                  acc | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
++               if (acc != want) {
++                  nir_intrinsic_set_access(intr, want);
++                  progress = true;
++               }
++            }
++         }
++      }
++      if (progress)
++         nir_progress(true, impl, nir_metadata_all);
++   }
++   return progress;
++}
++
++/* Match Anka's vka_spv_pool_fb pattern:
++ *   if ((load_deref(pfb[word_idx]) & bit_mask) == 0) {
++ *       deref_atomic(ior, pfb[word_idx], bit_mask);
++ *   }
++ * 1) Dominated dedup: remove any PFB check dominated by an earlier check with
++ *    identical SSA (word_idx, bit_mask).
++ * 2) Lossless subgroup coalescing (CS only): vote_ieq(word_idx) && vote_ieq(bit_mask)
++ *    -> elect() single-lane check, with exact per-lane fallback for divergent waves.
++ *    FS intentionally performs dominated deduplication only (no subgroup coalescing):
++ *    injecting is_helper_invocation/vote_ieq/elect into FS lowers to SAMPLE_MASK_IN,
++ *    triggers needs_full_quad_helper_invocations (RB_PS_CNTL.lodpixmask=1), and pushes
++ *    last-helper ((eq)) across ~80% of the FS, regressing Depth-only (+34%) on Adreno 830.
++ */
++struct tu_pfb_site {
++   nir_block *pred_block;
++   nir_if *nif;
++   nir_def *word_idx;
++   nir_def *bit_mask;
++   nir_deref_instr *arr_parent;
++   enum gl_access_qualifier load_acc;
++   enum gl_access_qualifier atom_acc;
++};
++
++static bool
++tu_match_pfb_if(nir_if *nif, struct tu_pfb_site *out)
++{
++   /* Else branch must be a single empty block */
++   if (!exec_list_is_singular(&nif->else_list))
++      return false;
++   nir_block *else_blk = nir_if_first_else_block(nif);
++   if (!exec_list_is_empty(&else_blk->instr_list))
++      return false;
++
++   /* Then branch must be a single block containing only derefs + 1 unused PFB atomicOr */
++   if (!exec_list_is_singular(&nif->then_list))
++      return false;
++   nir_block *then_blk = nir_if_first_then_block(nif);
++   nir_intrinsic_instr *atom = NULL;
++   nir_foreach_instr(instr, then_blk) {
++      if (instr->type == nir_instr_type_deref)
++         continue;
++      if (instr->type != nir_instr_type_intrinsic)
++         return false;
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      if (intr->intrinsic == nir_intrinsic_load_vulkan_descriptor ||
++          intr->intrinsic == nir_intrinsic_vulkan_resource_index)
++         continue;
++      if (atom || intr->intrinsic != nir_intrinsic_deref_atomic ||
++          nir_intrinsic_atomic_op(intr) != nir_atomic_op_ior)
++         return false;
++      if (!list_is_empty(&intr->def.uses))
++         return false;
++      atom = intr;
++   }
++   if (!atom)
++      return false;
++
++   nir_deref_instr *atom_deref = nir_src_as_deref(atom->src[0]);
++   nir_def *atom_w = NULL;
++   nir_deref_instr *atom_parent = NULL;
++   if (!tu_deref_is_pfb_ssbo(atom_deref, &atom_w, &atom_parent) || !atom_w || !atom_parent)
++      return false;
++   nir_def *atom_m = atom->src[1].ssa;
++
++   /* Condition must be ieq(iand(load_deref(pfb[atom_w]), atom_m), 0) */
++   nir_instr *cond_instr = nir_def_instr(nif->condition.ssa);
++   if (!cond_instr || cond_instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *cmp = nir_instr_as_alu(cond_instr);
++   if (cmp->op != nir_op_ieq)
++      return false;
++
++   nir_def *and_def = NULL;
++   if (nir_src_is_const(cmp->src[1].src) && nir_src_as_uint(cmp->src[1].src) == 0)
++      and_def = cmp->src[0].src.ssa;
++   else if (nir_src_is_const(cmp->src[0].src) && nir_src_as_uint(cmp->src[0].src) == 0)
++      and_def = cmp->src[1].src.ssa;
++   else
++      return false;
++
++   nir_instr *and_instr = nir_def_instr(and_def);
++   if (!and_instr || and_instr->type != nir_instr_type_alu)
++      return false;
++   nir_alu_instr *iand = nir_instr_as_alu(and_instr);
++   if (iand->op != nir_op_iand)
++      return false;
++
++   nir_def *ld_def = NULL;
++   if (iand->src[1].src.ssa == atom_m)
++      ld_def = iand->src[0].src.ssa;
++   else if (iand->src[0].src.ssa == atom_m)
++      ld_def = iand->src[1].src.ssa;
++   else
++      return false;
++
++   nir_instr *ld_instr = nir_def_instr(ld_def);
++   if (!ld_instr || ld_instr->type != nir_instr_type_intrinsic)
++      return false;
++   nir_intrinsic_instr *ld = nir_instr_as_intrinsic(ld_instr);
++   if (ld->intrinsic != nir_intrinsic_load_deref)
++      return false;
++
++   nir_deref_instr *ld_deref = nir_src_as_deref(ld->src[0]);
++   nir_def *ld_w = NULL;
++   nir_deref_instr *ld_parent = NULL;
++   if (!tu_deref_is_pfb_ssbo(ld_deref, &ld_w, &ld_parent) || ld_w != atom_w || !ld_parent)
++      return false;
++
++   nir_cf_node *prev = nir_cf_node_prev(&nif->cf_node);
++   if (!prev || prev->type != nir_cf_node_block)
++      return false;
++
++   out->pred_block = nir_cf_node_as_block(prev);
++   out->nif = nif;
++   out->word_idx = atom_w;
++   out->bit_mask = atom_m;
++   out->arr_parent = ld_parent;
++   out->load_acc = nir_intrinsic_access(ld);
++   out->atom_acc = nir_intrinsic_access(atom);
++   return true;
++}
++
++static void
++tu_emit_pfb_check(nir_builder *b, const struct tu_pfb_site *site)
++{
++   nir_deref_instr *elem = nir_build_deref_array(b, site->arr_parent, site->word_idx);
++   nir_def *cur = nir_load_deref_with_access(b, elem, site->load_acc);
++   nir_def *need = nir_ieq_imm(b, nir_iand(b, cur, site->bit_mask), 0);
++   nir_push_if(b, need);
++   nir_deref_atomic(b, 32, &elem->def, site->bit_mask,
++                    .access = site->atom_acc,
++                    .atomic_op = nir_atomic_op_ior);
++   nir_pop_if(b, NULL);
++}
++
++static void
++tu_collect_pfb_ifs(struct exec_list *cf_list, struct tu_pfb_site *sites,
++                   unsigned *count, unsigned cap)
++{
++   foreach_list_typed(nir_cf_node, node, node, cf_list) {
++      switch (node->type) {
++      case nir_cf_node_if: {
++         nir_if *nif = nir_cf_node_as_if(node);
++         struct tu_pfb_site s;
++         if (*count < cap && tu_match_pfb_if(nif, &s)) {
++            sites[(*count)++] = s;
++         } else {
++            tu_collect_pfb_ifs(&nif->then_list, sites, count, cap);
++            tu_collect_pfb_ifs(&nif->else_list, sites, count, cap);
++         }
++         break;
++      }
++      case nir_cf_node_loop: {
++         nir_loop *loop = nir_cf_node_as_loop(node);
++         tu_collect_pfb_ifs(&loop->body, sites, count, cap);
++         break;
++      }
++      default:
++         break;
++      }
++   }
++}
++
++static bool
++tu_nir_optimize_pfb(nir_shader *nir, unsigned *deduped_out, unsigned *coalesced_out)
++{
++   if (nir->info.stage != MESA_SHADER_FRAGMENT &&
++       nir->info.stage != MESA_SHADER_COMPUTE)
++      return false;
++
++   /* Quick scan: only touch shaders that actually have PFB set=2 binding=0 atomicOr */
++   bool any_pfb = false;
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++            if (intr->intrinsic == nir_intrinsic_deref_atomic &&
++                nir_intrinsic_atomic_op(intr) == nir_atomic_op_ior &&
++                tu_deref_is_pfb_ssbo(nir_src_as_deref(intr->src[0]), NULL, NULL)) {
++               any_pfb = true;
++               break;
++            }
++         }
++         if (any_pfb) break;
++      }
++      if (any_pfb) break;
++   }
++   if (!any_pfb)
++      return false;
++
++   /* Run CSE + copy_prop first so identical word_idx / bit_mask expressions share SSA defs */
++   NIR_PASS(_, nir, nir_opt_copy_prop);
++   NIR_PASS(_, nir, nir_opt_cse);
++
++   bool progress = false;
++   unsigned deduped = 0, coalesced = 0;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_metadata_require(impl, nir_metadata_dominance);
++
++      struct tu_pfb_site sites[64];
++      unsigned nsites = 0;
++      tu_collect_pfb_ifs(&impl->body, sites, &nsites, 64);
++      if (nsites == 0)
++         continue;
++
++      bool keep[64];
++      for (unsigned i = 0; i < nsites; i++) {
++         keep[i] = true;
++         for (unsigned j = 0; j < i; j++) {
++            if (!keep[j])
++               continue;
++            if (sites[j].word_idx == sites[i].word_idx &&
++                sites[j].bit_mask == sites[i].bit_mask &&
++                nir_block_dominates(sites[j].pred_block, sites[i].pred_block)) {
++               keep[i] = false;
++               break;
++            }
++         }
++      }
++
++      /* Fragment Shaders: dominated deduplication only (see comment above).
++       * Compute Shaders: dominated deduplication + lossless subgroup coalescing. */
++      const bool do_coalesce = (nir->info.stage == MESA_SHADER_COMPUTE);
++      nir_builder b = nir_builder_create(impl);
++      for (unsigned i = 0; i < nsites; i++) {
++         if (!keep[i]) {
++            nir_cf_node_remove(&sites[i].nif->cf_node);
++            deduped++;
++            progress = true;
++            continue;
++         }
++
++         if (!do_coalesce)
++            continue;
++
++         b.cursor = nir_before_cf_node(&sites[i].nif->cf_node);
++
++         nir_def *same_w = nir_vote_ieq(&b, 1, sites[i].word_idx);
++         nir_def *same_m = nir_vote_ieq(&b, 1, sites[i].bit_mask);
++         nir_def *all_same = nir_iand(&b, same_w, same_m);
++
++         nir_def *lane_active = nir_bcsel(&b, all_same, nir_elect(&b, 1), nir_imm_true(&b));
++         nir_push_if(&b, lane_active);
++         {
++            tu_emit_pfb_check(&b, &sites[i]);
++         }
++         nir_pop_if(&b, NULL);
++
++         nir_cf_node_remove(&sites[i].nif->cf_node);
++         coalesced++;
++         progress = true;
++      }
++
++      if (progress)
++         nir_progress(true, impl, nir_metadata_none);
++   }
++
++   if (progress)
++      NIR_PASS(_, nir, nir_opt_dce);
++
++   if (deduped_out) *deduped_out = deduped;
++   if (coalesced_out) *coalesced_out = coalesced;
++   return progress;
++}
++
+ nir_shader *
+ tu_spirv_to_nir(struct tu_device *dev,
+                 void *mem_ctx,
+@@ -252,8 +703,21 @@ tu_spirv_to_nir(struct tu_device *dev,
+       NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysval_options);
+    }
+ 
++   if (dev->physical_device->compiler_options.pfb_subgroup_coalesce) {
++      unsigned pfb_dedup = 0, pfb_coal = 0;
++      if (tu_nir_optimize_pfb(nir, &pfb_dedup, &pfb_coal) &&
++          unlikely(ir3_shader_debug & IR3_DBG_DISASM)) {
++         fprintf(stderr, "TU_PFB_OPT: deduped=%u coalesced=%u\n", pfb_dedup, pfb_coal);
++      }
++   }
++
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
++   if (dev->physical_device->compiler_options.pfb_early_late_z &&
++       tu_fs_is_pfb_only_writes(nir)) {
++      nir->info.fs.early_and_late_fragment_tests = true;
++   }
++
+    if (nir->info.ray_queries > 0) {
+       NIR_PASS(_, nir, nir_opt_ray_queries);
+       NIR_PASS(_, nir, nir_opt_ray_query_ranges);
+@@ -2159,6 +2623,28 @@ tu6_emit_xs(struct tu_crb &crb,
+ {
+    if (!xs) {
+       /* shader stage disabled */
++      if (CHIP >= A8XX) {
++         switch (stage) {
++         case MESA_SHADER_VERTEX:
++            crb.add(A6XX_SP_VS_BASE());
++            break;
++         case MESA_SHADER_TESS_CTRL:
++            crb.add(A6XX_SP_HS_BASE());
++            break;
++         case MESA_SHADER_TESS_EVAL:
++            crb.add(A6XX_SP_DS_BASE());
++            break;
++         case MESA_SHADER_GEOMETRY:
++            crb.add(A6XX_SP_GS_BASE());
++            break;
++         case MESA_SHADER_FRAGMENT:
++            crb.add(A6XX_SP_PS_BASE());
++            break;
++         case MESA_SHADER_COMPUTE:
++            crb.add(A6XX_SP_CS_BASE());
++            break;
++         }
++      }
+       return;
+    }
+ 
+@@ -2491,14 +2977,13 @@ tu6_emit_cs_config(struct tu_cs *cs,
+                                   .threadsize = thrsz));
+       }
+    } else {
+-      unsigned tile_height = (v->local_size[1] % 8 == 0)   ? 3
+-                             : (v->local_size[1] % 4 == 0) ? 5
+-                             : (v->local_size[1] % 2 == 0) ? 9
+-                                                           : 17;
+-      crb.add(SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0),
+-                             .threadsize = thrsz_cs,
+-                             .workgrouprastorderzfirsten = true,
+-                             .wgtilewidth = 4, .wgtileheight = tile_height));
++      if (!cs->device->physical_device->compiler_options.anka_cs_ubwc_tile) {
++         unsigned tile_height = ir3_cs_wg_tile_height(v->local_size[1], true);
++         crb.add(SP_CS_WGE_CNTL(CHIP, .linearlocalidregid = regid(63, 0),
++                                .threadsize = thrsz_cs,
++                                .workgrouprastorderzfirsten = true,
++                                .wgtilewidth = 4, .wgtileheight = tile_height));
++      }
+ 
+       crb.add(SP_PS_WAVE_CNTL(CHIP, .threadsize = THREAD64));
+ 
+@@ -2513,7 +2998,10 @@ tu6_emit_cs_config(struct tu_cs *cs,
+                                  ? WORKITEMRASTORDER_LINEAR
+                                  : WORKITEMRASTORDER_TILED));
+ 
+-      crb.add(SP_CS_HYSTERESIS(CHIP, 0)); // Sometimes is 0x08000000
++      const uint32_t cs_hyst =
++         (CHIP >= A8XX && cs->device->physical_device->compiler_options.anka_hw_regs)
++            ? 0x00000400u : 0u;
++      crb.add(SP_CS_HYSTERESIS(CHIP, .dword = cs_hyst));
+    }
+ }
+ 
+@@ -2691,10 +3179,35 @@ tu6_emit_fs_inputs(struct tu_cs *cs, const struct ir3_shader_variant *fs)
+             sysval_regs += 2;
+       }
+ 
++      uint32_t wave_pair_mode = 0;
++      const uint32_t odd_wp_opt =
++         cs->device->physical_device->compiler_options.anka_odd_wave_pair_opt;
++      if (CHIP >= A8XX && odd_wp_opt != 0 && fs && fs->compiler) {
++         if (odd_wp_opt >= 2) {
++            wave_pair_mode = 1;
++         } else {
++            /* Selective A8XX FS occupancy unlock (derived from Mesa 4a8bf17d03):
++             * disable dual-wave-pair allocation only when the register footprint
++             * produces an odd number of wave pairs (>1 and <16) in the RF.
++             */
++            unsigned regs_count =
++               fs->info.max_reg + 1 + ((fs->info.max_half_reg + 2) / 2);
++            unsigned reg_file =
++               cs->device->physical_device->info->props.reg_size_vec4;
++            if (regs_count > 0 && reg_file > 0) {
++               unsigned denom = regs_count * (fs->info.double_threadsize ? 2u : 1u);
++               unsigned pairs = reg_file / denom;
++               if (pairs > 1 && pairs < 16 && (pairs & 1))
++                  wave_pair_mode = 1;
++            }
++         }
++      }
++
+       tu_cs_emit_regs(cs, SP_PS_CNTL_1(CHIP,
+          .sysval_regs_count = sysval_regs,
+          .defer_wave_alloc_dis = true,
+          .evict_buf_mode = 1,
++         .wave_pair_mode = wave_pair_mode,
+       ));
+    }
+ 
+@@ -3148,21 +3661,50 @@ tu_setup_pvtmem(struct tu_device *dev,
+    mtx_lock(&pvtmem_bo->mtx);
+ 
+    if (pvtmem_bo->per_fiber_size < pvtmem_bytes) {
++      /* More than SP_xS_PVT_MEM_PARAM.MEMSIZEPERITEM can describe (255 * 512
++       * bytes per fiber): any size programmed would wrap and the shader would
++       * read its spills from the wrong place. Fail instead of corrupting.
++       */
++      if (align(pvtmem_bytes, 512) > (0xffu << 9)) {
++         mesa_loge("shader needs %u bytes of private memory per fiber, more "
++                   "than the hardware can address (%u)", pvtmem_bytes,
++                   0xffu << 9);
++         mtx_unlock(&pvtmem_bo->mtx);
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
+       if (pvtmem_bo->bo)
+          tu_bo_finish(dev, pvtmem_bo->bo);
+ 
+       pvtmem_bo->per_fiber_size =
+          util_next_power_of_two(align(pvtmem_bytes, 512));
++      /* SP_xS_PVT_MEM_PARAM.MEMSIZEPERITEM is 8 bits in 512-byte units: a
++       * power of two above 255 * 512 wraps to 0 there (128 KiB for a shader
++       * that needs 94 KiB), and every program set up with the shared BO from
++       * then on reads its spills as zeros. Keep the largest size the field
++       * holds when the shader's own need still fits in it.
++       */
++      const uint32_t max_per_fiber = 0xff << 9;
++      if (pvtmem_bo->per_fiber_size > max_per_fiber)
++         pvtmem_bo->per_fiber_size = max_per_fiber;
+       pvtmem_bo->per_sp_size =
+          align(pvtmem_bo->per_fiber_size *
+                   dev->physical_device->info->fibers_per_sp,
+                1 << 12);
++      if (per_wave && dev->physical_device->compiler_options.anka_double_pvtmem &&
++          FD_QUIRK(dev->physical_device->info, QCTDD10982019_double_pvtmem_size))
++         pvtmem_bo->per_sp_size *= 2;
+       uint32_t total_size =
+          dev->physical_device->info->num_sp_cores * pvtmem_bo->per_sp_size;
+ 
+       VkResult result = tu_bo_init_new(dev, NULL, &pvtmem_bo->bo, total_size,
+                                        TU_BO_ALLOC_INTERNAL_RESOURCE, "pvtmem");
+       if (result != VK_SUCCESS) {
++         /* The old BO is gone: forget it and its size, so the next program
++          * grows from nothing instead of taking a reference on a freed BO.
++          */
++         pvtmem_bo->bo = NULL;
++         pvtmem_bo->per_fiber_size = 0;
++         pvtmem_bo->per_sp_size = 0;
+          mtx_unlock(&pvtmem_bo->mtx);
+          return result;
+       }
+@@ -3353,6 +3895,17 @@ tu_upload_shader(struct tu_device *dev,
+       }
+    }
+ 
++   if (dev->physical_device->compiler_options.anka_cs_fastpath &&
++       likely(!dev->vk.memory_trace_data.is_enabled) &&
++       shader->cs.status == VK_SUCCESS && shader->bo.bo) {
++      uint32_t *start = static_cast<uint32_t *>(tu_suballoc_bo_map(&shader->bo));
++      uint32_t used = (shader->cs.cur - start) * sizeof(uint32_t);
++      shader->cs.end = shader->cs.cur;
++      pthread_mutex_lock(&dev->pipeline_mutex);
++      tu_suballoc_bo_trim(&dev->pipeline_suballoc, &shader->bo, used);
++      pthread_mutex_unlock(&dev->pipeline_mutex);
++   }
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -3403,6 +3956,7 @@ tu_shader_init(struct tu_device *dev, const void *key_data, size_t key_size)
+ 
+    shader->const_state.fdm_ubo.idx = -1;
+    shader->const_state.dynamic_offsets_ubo.idx = -1;
++   shader->const_state.dynamic_offset_loc = UINT32_MAX;
+    shader->const_state.inline_uniforms_ubo.idx = -1;
+    shader->const_state.bindless_base_addrs_ubo.idx = -1;
+ 
+@@ -3591,6 +4145,10 @@ tu_lower_nir(struct tu_device *dev,
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+             nir_address_format_32bit_offset);
+ 
++   bool anka_ro_global =
++      dev->physical_device->compiler_options.ro_global_preamble &&
++      tu_shader_has_ro_global_memory(nir);
++
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
+             nir_address_format_vec2_index_32bit_offset);
+ 
+@@ -3600,6 +4158,13 @@ tu_lower_nir(struct tu_device *dev,
+    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+             nir_address_format_64bit_global_32bit_offset);
+ 
++   if (anka_ro_global) {
++      if (tu_nir_mark_ro_global_loads(nir) &&
++          unlikely(ir3_shader_debug & IR3_DBG_DISASM)) {
++         fprintf(stderr, "TU_RO_GLOBAL: marked read-only load_global CAN_REORDER|NON_WRITEABLE\n");
++      }
++   }
++
+    if (nir->info.stage == MESA_SHADER_COMPUTE) {
+       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types,
+                nir_var_mem_shared, shared_type_info);
+@@ -3701,6 +4266,13 @@ tu_shader_create(struct tu_device *dev,
+ 
+    struct ir3_shader_nir_options nir_options;
+    init_ir3_nir_options(&nir_options, key);
++   /* An SSBO range fits below 2^31 on the targeted device. Across a 32-bit
++    * wrap, adjacent words cannot both be in bounds. With robustness enabled,
++    * an out-of-bounds scalar access is observable, so leave offsets alone.
++    */
++   nir_options.ssbo_offset_vec =
++      dev->physical_device->compiler_options.ssbo_offset_vec &&
++      !key->robust_storage_access;
+ 
+    ir3_finalize_nir(dev->compiler, &nir_options, nir);
+ 
+@@ -3812,6 +4384,13 @@ tu_shader_create(struct tu_device *dev,
+           (fs->no_earlyz || fs->writes_stencilref)) {
+          shader->fs.lrz.force_late_z = true;
+       }
++      if (unlikely(ir3_shader_debug & IR3_DBG_DISASM)) {
++         fprintf(stderr,
++                 "TU_FS_EARLYZ: has_kill=%d no_earlyz=%d early_ft=%d has_no_side_effects=%d lrz_status=0x%x force_late_z=%d\n",
++                 fs->has_kill, fs->no_earlyz, fs->fs.early_fragment_tests,
++                 fs->has_no_side_effects, shader->fs.lrz.status,
++                 shader->fs.lrz.force_late_z);
++      }
+       break;
+    }
+    default:
+@@ -4118,6 +4697,8 @@ tu_shader_key_robustness(struct tu_shader_key *key,
+ {
+    key->robust_storage_access2 =
+       (rs->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
++   key->robust_storage_access = key->robust_storage_access2 ||
++      rs->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+    key->robust_uniform_access2 =
+       (rs->uniform_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
+ }
+diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
+index e729d44..73719b3 100644
+--- a/src/freedreno/vulkan/tu_shader.h
++++ b/src/freedreno/vulkan/tu_shader.h
+@@ -141,7 +141,8 @@ struct tu_shader_key {
+    bool lower_view_index_to_device_index : 1;
+    bool custom_resolve : 1;
+    bool emulate_alpha_to_coverage : 1;
+-   uint32_t padding : 23;
++   bool robust_storage_access : 1;
++   uint32_t padding : 22;
+ 
+    enum ir3_wavesize_option api_wavesize, real_wavesize;
+ 
+diff --git a/src/freedreno/vulkan/tu_suballoc.cc b/src/freedreno/vulkan/tu_suballoc.cc
+index 81eadc8..5cb6d84 100644
+--- a/src/freedreno/vulkan/tu_suballoc.cc
++++ b/src/freedreno/vulkan/tu_suballoc.cc
+@@ -104,6 +104,22 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo,
+    return VK_SUCCESS;
+ }
+ 
++void
++tu_suballoc_bo_trim(struct tu_suballocator *suballoc,
++                    struct tu_suballoc_bo *suballoc_bo,
++                    uint32_t used_size)
++{
++   assert(used_size <= suballoc_bo->size);
++   if (!suballoc->bo || suballoc->bo != suballoc_bo->bo)
++      return;
++
++   uint64_t offset = suballoc_bo->iova - suballoc->bo->iova;
++   if (offset + suballoc_bo->size == suballoc->next_offset) {
++      suballoc_bo->size = used_size;
++      suballoc->next_offset = offset + used_size;
++   }
++}
++
+ void
+ tu_suballoc_bo_free(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo)
+ {
+diff --git a/src/freedreno/vulkan/tu_suballoc.h b/src/freedreno/vulkan/tu_suballoc.h
+index 0c82d0b..db9fb9e 100644
+--- a/src/freedreno/vulkan/tu_suballoc.h
++++ b/src/freedreno/vulkan/tu_suballoc.h
+@@ -55,6 +55,11 @@ tu_suballoc_bo_alloc(struct tu_suballoc_bo *suballoc_bo, struct tu_suballocator
+ void *
+ tu_suballoc_bo_map(struct tu_suballoc_bo *bo);
+ 
++void
++tu_suballoc_bo_trim(struct tu_suballocator *suballoc,
++                    struct tu_suballoc_bo *suballoc_bo,
++                    uint32_t used_size);
++
+ void
+ tu_suballoc_bo_free(struct tu_suballocator *suballoc, struct tu_suballoc_bo *bo);
+ 
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..341b115 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -153,6 +153,11 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+       /* This UBWC flag was introduced in a5xx. */
+       bool ubwc = hnd->handle->data[hnd->handle->numFds + 1] & 0x08000000;
+       out->modifier = ubwc ? DRM_FORMAT_MOD_QCOM_COMPRESSED : DRM_FORMAT_MOD_LINEAR;
++   } else {
++      /* Snapalloc (Android 15+ Qualcomm gralloc) handles carry no 'gmsm' magic. The buffer was allocated for the usage the
++       * driver asked (GPU render target/texture, no private UBWC bit), which gralloc lays out linear: an INVALID modifier
++       * would let the driver pick its own tiling and the compositor would read the tiles as rows. */
++      out->modifier = DRM_FORMAT_MOD_LINEAR;
+    }
+ #endif
+ 
+diff --git a/src/vulkan/runtime/vk_graphics_state.c b/src/vulkan/runtime/vk_graphics_state.c
+index e11d9d3..c878e0b 100644
+--- a/src/vulkan/runtime/vk_graphics_state.c
++++ b/src/vulkan/runtime/vk_graphics_state.c
+@@ -1,5 +1,7 @@
+ #include "vk_graphics_state.h"
+ 
++#include <math.h>
++
+ #include "vk_alloc.h"
+ #include "vk_android.h"
+ #include "vk_command_buffer.h"
+@@ -2194,6 +2196,26 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
+    }                                                              \
+ } while(0)
+ 
++/* Byte equality for small fixed-size substructures in 8-byte words
++ * (ARMSX2 bc093ad+548e08f).
++ */
++static inline bool
++dyn_bytes_equal(const void *a, const void *b, size_t size)
++{
++   const uint8_t *pa = a, *pb = b;
++   uint64_t diff = 0;
++   size_t i = 0;
++   for (; i + 8 <= size; i += 8) {
++      uint64_t wa, wb;
++      memcpy(&wa, pa + i, 8);
++      memcpy(&wb, pb + i, 8);
++      diff |= wa ^ wb;
++   }
++   for (; i < size; i++)
++      diff |= pa[i] ^ pb[i];
++   return diff == 0;
++}
++
+ void
+ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+                                const struct vk_dynamic_graphics_state *src)
+@@ -2241,34 +2263,58 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+    COPY_IF_SET(TS_PATCH_CONTROL_POINTS, ts.patch_control_points);
+    COPY_IF_SET(TS_DOMAIN_ORIGIN, ts.domain_origin);
+ 
+-   COPY_IF_SET(VP_VIEWPORT_COUNT, vp.viewport_count);
++   const bool vp_scalars_unchanged =
++      dst->vp.viewport_count == src->vp.viewport_count &&
++      dst->vp.scissor_count == src->vp.scissor_count &&
++      dst->vp.depth_clip_negative_one_to_one ==
++         src->vp.depth_clip_negative_one_to_one &&
++      dst->vp.depth_clamp_mode == src->vp.depth_clamp_mode &&
++      dyn_bytes_equal(&dst->vp.depth_clamp_range, &src->vp.depth_clamp_range,
++                      sizeof(src->vp.depth_clamp_range)) &&
++      !isnan(src->vp.depth_clamp_range.minDepthClamp) &&
++      !isnan(src->vp.depth_clamp_range.maxDepthClamp);
++
++   if (!vp_scalars_unchanged)
++      COPY_IF_SET(VP_VIEWPORT_COUNT, vp.viewport_count);
+    if (IS_SET_IN_SRC(VP_VIEWPORTS)) {
+       assert(IS_SET_IN_SRC(VP_VIEWPORT_COUNT));
+       COPY_ARRAY(VP_VIEWPORTS, vp.viewports, src->vp.viewport_count);
+    }
+ 
+-   COPY_IF_SET(VP_SCISSOR_COUNT, vp.scissor_count);
++   if (!vp_scalars_unchanged)
++      COPY_IF_SET(VP_SCISSOR_COUNT, vp.scissor_count);
+    if (IS_SET_IN_SRC(VP_SCISSORS)) {
+       assert(IS_SET_IN_SRC(VP_SCISSOR_COUNT));
+       COPY_ARRAY(VP_SCISSORS, vp.scissors, src->vp.scissor_count);
+    }
+ 
+-   COPY_IF_SET(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
+-               vp.depth_clip_negative_one_to_one);
++   if (!vp_scalars_unchanged)
++      COPY_IF_SET(VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
++                  vp.depth_clip_negative_one_to_one);
+ 
+-   if (IS_SET_IN_SRC(VP_DEPTH_CLAMP_RANGE)) {
++   if (!vp_scalars_unchanged && IS_SET_IN_SRC(VP_DEPTH_CLAMP_RANGE)) {
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_mode);
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_range.minDepthClamp);
+       COPY_MEMBER(VP_DEPTH_CLAMP_RANGE, vp.depth_clamp_range.maxDepthClamp);
+    }
+ 
+-   COPY_IF_SET(DR_ENABLE, dr.enable);
+-   COPY_IF_SET(DR_MODE, dr.mode);
+-   if (IS_SET_IN_SRC(DR_RECTANGLES)) {
+-      COPY_MEMBER(DR_RECTANGLES, dr.rectangle_count);
+-      COPY_ARRAY(DR_RECTANGLES, dr.rectangles, src->dr.rectangle_count);
++   if (!dyn_bytes_equal(&dst->dr, &src->dr, sizeof(src->dr))) {
++      COPY_IF_SET(DR_ENABLE, dr.enable);
++      COPY_IF_SET(DR_MODE, dr.mode);
++      if (IS_SET_IN_SRC(DR_RECTANGLES)) {
++         COPY_MEMBER(DR_RECTANGLES, dr.rectangle_count);
++         COPY_ARRAY(DR_RECTANGLES, dr.rectangles, src->dr.rectangle_count);
++      }
+    }
+ 
++   const bool rs_unchanged =
++      dyn_bytes_equal(&dst->rs, &src->rs, sizeof(src->rs)) &&
++      !isnan(src->rs.extra_primitive_overestimation_size) &&
++      !isnan(src->rs.depth_bias.constant_factor) &&
++      !isnan(src->rs.depth_bias.clamp) &&
++      !isnan(src->rs.depth_bias.slope_factor) &&
++      !isnan(src->rs.line.width);
++   if (!rs_unchanged) {
+    COPY_IF_SET(RS_RASTERIZER_DISCARD_ENABLE, rs.rasterizer_discard_enable);
+    COPY_IF_SET(RS_DEPTH_CLAMP_ENABLE, rs.depth_clamp_enable);
+    COPY_IF_SET(RS_DEPTH_CLIP_ENABLE, rs.depth_clip_enable);
+@@ -2292,17 +2338,24 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+    COPY_IF_SET(RS_LINE_STIPPLE_ENABLE, rs.line.stipple.enable);
+    COPY_IF_SET(RS_LINE_STIPPLE, rs.line.stipple.factor);
+    COPY_IF_SET(RS_LINE_STIPPLE, rs.line.stipple.pattern);
++   }
+ 
+-   COPY_IF_SET(FSR, fsr.fragment_size.width);
+-   COPY_IF_SET(FSR, fsr.fragment_size.height);
+-   COPY_IF_SET(FSR, fsr.combiner_ops[0]);
+-   COPY_IF_SET(FSR, fsr.combiner_ops[1]);
++   if (!dyn_bytes_equal(&dst->fsr, &src->fsr, sizeof(src->fsr))) {
++      COPY_IF_SET(FSR, fsr.fragment_size.width);
++      COPY_IF_SET(FSR, fsr.fragment_size.height);
++      COPY_IF_SET(FSR, fsr.combiner_ops[0]);
++      COPY_IF_SET(FSR, fsr.combiner_ops[1]);
++   }
+ 
+-   COPY_IF_SET(MS_RASTERIZATION_SAMPLES, ms.rasterization_samples);
+-   COPY_IF_SET(MS_SAMPLE_MASK, ms.sample_mask);
+-   COPY_IF_SET(MS_ALPHA_TO_COVERAGE_ENABLE, ms.alpha_to_coverage_enable);
+-   COPY_IF_SET(MS_ALPHA_TO_ONE_ENABLE, ms.alpha_to_one_enable);
+-   COPY_IF_SET(MS_SAMPLE_LOCATIONS_ENABLE, ms.sample_locations_enable);
++   if (!dyn_bytes_equal(&dst->ms, &src->ms,
++                        offsetof(struct vk_dynamic_graphics_state, ms.sample_locations) -
++                        offsetof(struct vk_dynamic_graphics_state, ms))) {
++      COPY_IF_SET(MS_RASTERIZATION_SAMPLES, ms.rasterization_samples);
++      COPY_IF_SET(MS_SAMPLE_MASK, ms.sample_mask);
++      COPY_IF_SET(MS_ALPHA_TO_COVERAGE_ENABLE, ms.alpha_to_coverage_enable);
++      COPY_IF_SET(MS_ALPHA_TO_ONE_ENABLE, ms.alpha_to_one_enable);
++      COPY_IF_SET(MS_SAMPLE_LOCATIONS_ENABLE, ms.sample_locations_enable);
++   }
+ 
+    if (IS_SET_IN_SRC(MS_SAMPLE_LOCATIONS)) {
+       assert(dst->ms.sample_locations != NULL);
+@@ -2324,6 +2377,8 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+       COPY_MEMBER(DS_DEPTH_BOUNDS_TEST_BOUNDS, ds.depth.bounds_test.max);
+    }
+ 
++   if (!dyn_bytes_equal(&dst->ds.stencil, &src->ds.stencil,
++                        sizeof(src->ds.stencil))) {
+    COPY_IF_SET(DS_STENCIL_TEST_ENABLE, ds.stencil.test_enable);
+    if (IS_SET_IN_SRC(DS_STENCIL_OP)) {
+       COPY_MEMBER(DS_STENCIL_OP, ds.stencil.front.op.fail);
+@@ -2347,6 +2402,7 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+       COPY_MEMBER(DS_STENCIL_REFERENCE, ds.stencil.front.reference);
+       COPY_MEMBER(DS_STENCIL_REFERENCE, ds.stencil.back.reference);
+    }
++   }
+ 
+    COPY_IF_SET(CB_LOGIC_OP_ENABLE, cb.logic_op_enable);
+    COPY_IF_SET(CB_LOGIC_OP, cb.logic_op);
+@@ -2390,7 +2446,8 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
+ 
+    COPY_IF_SET(RP_ATTACHMENTS, rp.attachments);
+ 
+-   if (IS_SET_IN_SRC(INPUT_ATTACHMENT_MAP)) {
++   if (IS_SET_IN_SRC(INPUT_ATTACHMENT_MAP) &&
++       !dyn_bytes_equal(&dst->ial, &src->ial, sizeof(src->ial))) {
+       COPY_MEMBER(INPUT_ATTACHMENT_MAP, ial.color_attachment_count);
+       COPY_ARRAY(INPUT_ATTACHMENT_MAP, ial.color_map,
+                  MESA_VK_MAX_COLOR_ATTACHMENTS);

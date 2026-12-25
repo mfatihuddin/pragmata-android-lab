@@ -1,0 +1,194 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="prg_memory">Memoria de texturas y temperatura</string>
+    <string name="prg_reconstruction">Reconstrucción de imagen</string>
+    <string name="prg_reconstruction_help">Método para reconstruir la escena 3D.</string>
+    <string name="prg_gsr2">Snapdragon GSR2</string>
+    <string name="prg_fsr4">FSR 4.1.1 NPU</string>
+    <string name="prg_fsr4_experimental">FSR 4.1.1 NPU (experimental)</string>
+    <string name="prg_npu_power">Perfil energético de la NPU</string>
+    <string name="prg_npu_power_help">Perfil que se solicita al iniciar FSR.</string>
+    <string name="prg_fsr4_graph">Variante de grafo FSR 4 NPU</string>
+    <string name="prg_fsr4_graph_help">Elige el paquete de red HTP v79 y su resolución interna. Se aplica al reiniciar.</string>
+    <string-array name="prg_fsr4_graphs">
+        <item>1080p Clásico · P21 (referencia)</item>
+        <item>1080p Turbo · P26 (NPU más rápido)</item>
+        <item>720p Rendimiento · P26 (−65 MiB RAM)</item>
+    </string-array>
+    <string name="prg_fsr4_opt">Optimizaciones FSR 4 NPU</string>
+    <string name="prg_fsr4_opt_help">Caché paralela (2 hilos), bus NPU máximo, omitir X0 (−20 MiB RAM) y barreras agrupadas. Se aplica al reiniciar.</string>
+    <string-array name="prg_fsr4_opts">
+        <item>Desactivado (referencia)</item>
+        <item>Estándar (Seguro)</item>
+        <item>Agresivo A/B (Estándar + Omitir CIVAC salida)</item>
+    </string-array>
+    <string name="prg_fsr4_async">Ejecución asíncrona FSR 4</string>
+    <string name="prg_fsr4_async_help">Ejecuta espera e inferencia NPU en hilo auxiliar mientras graba el cierre GPU (ASYNC + ASYNC_COPY).</string>
+    <string name="prg_gsr2_quality">Calidad temporal GSR2</string>
+    <string name="prg_gsr2_quality_help">Elige el perfil de detalle y estabilidad de GSR2.</string>
+    <string-array name="prg_gsr2_qualities">
+        <item>Clásico (defecto)</item>
+        <item>Alta nitidez (recomendado)</item>
+        <item>Solo correcciones de detalle · perfil de movimiento actual</item>
+        <item>Estabilidad</item>
+    </string-array>
+    <string name="prg_rcas_pre">Protección HDR de nitidez GSR2</string>
+    <string name="prg_rcas_pre_help">Evita destellos en altas luces al activar la nitidez temporal RCAS.</string>
+    <string name="prg_gsr2_fallback_help">Se aplica si FSR 4 recurre a GSR2.</string>
+    <string name="prg_output_profile">Resolución de salida</string>
+    <string name="prg_output_profile_help">Elige salida 864p (predeterminada) o 720p nativa (1:1 con P26-720, evita reescalado 720p→864p). Independiente de la escala interna 3D. Se aplica al reiniciar.</string>
+    <string-array name="prg_output_profiles">
+        <item>FSR4 NPU 864p · 1536 × 864 (predeterminado)</item>
+        <item>FSR4 NPU 720p · 1280 × 720 nativo (rendimiento)</item>
+    </string-array>
+    <string name="prg_render_resolution">Resolución interna 3D</string>
+    <string name="prg_render_resolution_help">Ajusta el tamaño 3D en modo 864p (720p nativo usa 640 × 360 sin doble escalado). Se aplica al reiniciar el juego.</string>
+    <string-array name="prg_render_resolutions">
+        <item>Calidad · 768 × 432 (100%)</item>
+        <item>Equilibrado · 704 × 396 (92%)</item>
+        <item>Rendimiento · 640 × 360 (83%)</item>
+    </string-array>
+    <string name="prg_render_resolution_720_help">Las opciones bajo 640×360 requieren FSR4 P26-720 (320×180 -75 %, 352×198 -70 %, 384×216 -64 %, 448×252 -51 %, 512×288 -36 %, 576×324 -19 %) y pueden suavizar detalles finos. La salida y el HUD siguen en 720p. Reinicia el juego para aplicar.</string>
+    <string-array name="prg_render_resolutions_720">
+        <item>Mínimo · 320 × 180</item>
+        <item>Ultraligero · 352 × 198</item>
+        <item>Extremo · 384 × 216</item>
+        <item>Turbo · 448 × 252</item>
+        <item>Máx. FPS · 512 × 288</item>
+        <item>Ultra fluido · 576 × 324</item>
+        <item>Rendimiento · 640 × 360 (predeterminada)</item>
+        <item>Equilibrado · 704 × 396</item>
+        <item>Calidad · 768 × 432</item>
+    </string-array>
+    <string name="prg_render_resolution_864_help">Tamaño 3D real para salida 864p. Las opciones bajo 640×360 (384×216 -64 %, 448×252 -51 %, 512×288 -36 %, 576×324 -19 %) así como Alta y Ultra requieren FSR4 P26-1080 explícito. La salida y el HUD siguen en 864p. Reinicia para aplicar.</string>
+    <string-array name="prg_render_resolutions_864">
+        <item>Extremo · 384 × 216</item>
+        <item>Turbo · 448 × 252</item>
+        <item>Máx. FPS · 512 × 288</item>
+        <item>Ultra fluido · 576 × 324</item>
+        <item>Rendimiento · 640 × 360 (83 %)</item>
+        <item>Equilibrada · 704 × 396 (92 %)</item>
+        <item>Estándar · 768 × 432 (100 %)</item>
+        <item>Alta · 832 × 468 (+17 %)</item>
+        <item>Ultra · 960 × 540 (+56 %)</item>
+    </string-array>
+    <string name="prg_astra_drs">Resolución dinámica (DRS)</string>
+    <string name="prg_astra_drs_help">Ajusta la resolución interna 3D desde el máximo elegido (hasta Calidad 768×432 en 720p y Ultra 960×540 en 864p) con saltos proporcionales para evitar tirones. Equilibrado baja hasta 576p/512p; Combate baja hasta 448×252 para sostener fluidez en batallas pesadas. Requiere FSR4 P26-720 o P26-1080. Se aplica al reiniciar.</string>
+    <string-array name="prg_astra_drs_modes">
+        <item>Apagado (resolución fija)</item>
+        <item>Equilibrado (piso 576p / 512p)</item>
+        <item>Combate · Máx. fluidez (piso 448×252)</item>
+    </string-array>
+    <string name="prg_astra_vision_mip">Detalle de texturas</string>
+    <string name="prg_astra_vision_mip_help">Usa texturas más nítidas (−0,5 LOD) en materiales repetitivos. Funciona en FSR4 y GSR2. Sincronizado con Avanzado. Se aplica al reiniciar.</string>
+    <string-array name="prg_astra_vision_mip_modes">
+        <item>Apagado (predeterminado)</item>
+        <item>Activado (−0,5 LOD)</item>
+    </string-array>
+    <string name="prg_astra_fsr4_sharp">Nitidez FSR4 (RCAS)</string>
+    <string name="prg_astra_fsr4_sharp_help">Nitidez RCAS HDR integrada en FSR4 (P26-720 y P26-1080, 0 pases extra). Sincronizado con Avanzado.</string>
+    <string-array name="prg_astra_fsr4_sharps">
+        <item>Apagado (0)</item>
+        <item>Suave (15)</item>
+        <item>Equilibrada (25 · predeterminado)</item>
+        <item>Nítida (40)</item>
+        <item>Fuerte (60)</item>
+    </string-array>
+    <string name="prg_re_profile">RE Engine Mobile</string>
+    <string name="prg_re_profile_help">Ajusta RenderConfig de RE Engine al iniciar. Original no instala hooks. Optimizado aplica ajustes equivalentes de Meshlet, AO y LOD de sombras. Rendimiento añade LOD móvil moderado (0,65×) y sombras a 768p. Se aplica al reiniciar.</string>
+    <string-array name="prg_re_profiles">
+        <item>Original (predeterminado)</item>
+        <item>Optimizado · Meshlet + AO + LOD sombras</item>
+        <item>Rendimiento · LOD móvil + sombras 768p</item>
+    </string-array>
+    <string name="prg_presentation">Escalado de presentación</string>
+    <string name="prg_presentation_help">Filtro para adaptar la imagen final a la pantalla.</string>
+    <string name="prg_graphics_restart">Estos ajustes se aplican al reiniciar el juego.</string>
+    <string name="prg_margin">Proteger texturas recientes</string>
+    <string name="prg_margin_help">Prioriza las texturas antiguas al liberar espacio del presupuesto.</string>
+    <string name="prg_return">Devolver bloques de texturas vacíos</string>
+    <string name="prg_return_help">Devuelve bloques de memoria de texturas vacíos cuando hay presión de RAM.</string>
+    <string name="prg_window">Ventana de texturas recientes (fotogramas)</string>
+    <string name="prg_window_help">Durante cuánto tiempo se priorizan las texturas usadas recientemente. Cero elimina la ventana.</string>
+    <string name="prg_cooldown">Intervalo entre podas (fotogramas)</string>
+    <string name="prg_cooldown_help">Espera mínima cuando la presión lo permite. Cero elimina la espera.</string>
+    <string name="prg_feedback">Reinicio del seguimiento del pool (fotogramas)</string>
+    <string name="prg_feedback_help">Cada cuántos fotogramas el pool de texturas borra sus marcas de uso.</string>
+    <string name="prg_pin">Afinidad de CPU según la temperatura</string>
+    <string name="prg_pin_help">Ajusta la afinidad de algunos hilos de CPU cuando Android indica calor.</string>
+    <string name="prg_spin">Espera térmica del codificador</string>
+    <string name="prg_spin_help">Reduce la espera activa del codificador cuando Android indica calor.</string>
+    <string name="prg_advanced_game">Interruptores avanzados de este juego</string>
+    <string name="prg_advanced_global">Interruptores avanzados globales</string>
+    <string name="prg_source_used">Valor sobrescrito por %1$s.</string>
+    <string name="prg_source_replaced">Esta selección tiene prioridad sobre %1$s.</string>
+    <string name="prg_external_value">Valor: %1$s</string>
+    <string name="prg_automatic">Automático (%1$s)</string>
+    <string name="prg_presentation_value">%1$s solicitado · %2$s</string>
+    <string name="prg_restart_other">La reconstrucción, el perfil NPU, los ajustes GSR2, el escalado por dispositivo, la memoria y la temperatura se aplican al reiniciar.</string>
+    <string name="prg_backend_last">Backend observado en el último registro</string>
+    <string name="prg_backend_in_game">Backend observado en esta sesión: %1$s</string>
+    <string name="prg_backend_unknown">Sin confirmación en el registro reciente</string>
+    <string name="prg_fallback">Alternativa usada: %1$s</string>
+    <string name="prg_fallback_copy">Alternativa usada: ruta de copia</string>
+    <string name="prg_bilinear">Bilineal</string>
+    <string name="prg_nearest">Vecino más cercano</string>
+    <string-array name="prg_power_modes">
+        <item>Bajo (Low)</item>
+        <item>Equilibrado (Balanced, recomendado)</item>
+        <item>Turbo</item>
+        <item>Ráfaga (Burst)</item>
+    </string-array>
+    <string name="prg_renderer_experiments">Experimentos del renderer</string>
+    <string name="prg_gw_overlap">Indexar escrituras GPU de texturas</string>
+    <string name="prg_gw_overlap_help">Omite rangos que no coinciden con escrituras GPU completadas. Requiere conservar el orden de imágenes (activo por defecto).</string>
+    <string name="prg_ds_store">Omitir almacenamientos de profundidad y stencil de solo lectura</string>
+    <string name="prg_ds_store_help">Solo en pases dinámicos donde se comprueba que el plano no se modificó.</string>
+    <string name="prg_stencil_uint">Muestrear stencil como entero sin signo</string>
+    <string name="prg_stencil_uint_help">Usa muestreo entero cuando una vista de textura selecciona stencil.</string>
+    <string name="prg_memu_gather">Reunir argumentos indirectos de malla</string>
+    <string name="prg_memu_gather_help">Evita una copia de argumentos alineados en la ruta compatible de emulación de mallas.</string>
+    <string name="prg_custom_values">Valores personalizados del entorno</string>
+    <string name="prg_memu_arena_fit">Reutilizar buffers de malla adecuados</string>
+    <string name="prg_memu_arena_fit_help">Prioriza un buffer ya disponible con espacio para cargas recientes de malla. Se aplica al reiniciar.</string>
+    <string name="prg_gsr2_hdr_history">Historial HDR lineal en GSR2</string>
+    <string name="prg_gsr2_hdr_history_help">Mezcla las altas luces actuales y anteriores en luz lineal. Requiere correcciones de calidad temporal y reiniciar.</string>
+    <string name="prg_gsr2_hcr_edges">Filtro de historial eficiente en GSR2</string>
+    <string name="prg_gsr2_hcr_edges_help">Reduce las lecturas de historial en movimiento conservando el filtro y sus límites. Requiere correcciones de calidad temporal y reiniciar.</string>
+    <string name="prg_memu_arena_policy">Tamaño adaptativo de arenas de malla</string>
+    <string name="prg_memu_arena_policy_help">Usa pasos 1,5x e histéresis de reducción según RAM libre para evitar realocaciones repetidas sin inflar la memoria.</string>
+    <string name="prg_memu_slim_primid">Indexar mallas sin PrimitiveId</string>
+    <string name="prg_memu_slim_primid_help">Omite PrimitiveId cuando el shader de píxel no lo lee para dibujar indexado en vez de expandir triángulos. Se aplica al reiniciar.</string>
+    <string name="prg_memu_interleaved_v4">VS vectorizado en mallas intercaladas</string>
+    <string name="prg_memu_interleaved_v4_help">Usa lecturas de 128 bits y multiplicación exacta sin división entera en shaders de vértice no indexados. Se aplica al reiniciar.</string>
+    <string name="prg_memu_cs_vec4">Escrituras vectorizadas en compute de malla</string>
+    <string name="prg_memu_cs_vec4_help">Escribe salidas vec4 alineadas de malla en bloques de 128 bits en lugar de cuatro escrituras escalares. Se aplica al reiniciar.</string>
+    <string name="prg_spv_hoist_img_size">Sacar consultas de tamaño de imagen de bucles</string>
+    <string name="prg_spv_hoist_img_size_help">Mueve consultas invariantes de tamaño de imagen fuera de bucles de cómputo (incluyendo soft-raster). Se aplica al reiniciar.</string>
+    <string name="prg_spv_pq_guard_split">Separar contadores de bucles en cola persistente</string>
+    <string name="prg_spv_pq_guard_split_help">Asigna un contador de guarda de 4096 propio a cada bucle anidado en los shaders de cola persistente para evitar salidas prematuras y esperas de 5,6 ms. Se aplica al reiniciar.</string>
+    <string name="prg_spv_pq_idle_cap">Límite de giros ociosos en cola persistente</string>
+    <string name="prg_spv_pq_idle_cap_help">Termina sondeos bloqueados tras N iteraciones consecutivas sin trabajo real, manteniendo el tope de 4096 para trabajo activo (512 recomendado primero). Se aplica al reiniciar.</string>
+    <string name="prg_exec_slots">Ranuras de command buffers</string>
+    <string name="prg_exec_slots_help">Número de ranuras de envío en vuelo antes de esperar a la GPU (acotado a 16 con espera segura de arenas MEMU). Se aplica al reiniciar.</string>
+    <string name="prg_exec_slots_default">8 (Predeterminado)</string>
+    <string name="prg_exec_slots_16">16 (Ampliado)</string>
+    <string name="prg_tex_table_runs">Agrupar actualizaciones contiguas de descriptores</string>
+    <string name="prg_tex_table_runs_help">Combina ranuras contiguas modificadas dentro de cada lote bindless manteniendo el orden y la sincronización. Se aplica al reiniciar.</string>
+    <string name="prg_tex_bands_small">Subida por bandas en texturas pequeñas</string>
+    <string name="prg_tex_bands_small_help">Extiende la subida parcial por bandas a texturas densas desde 128 KiB con suciedad ≤50 % (requiere DM_VK_BANDS=1). Se aplica al reiniciar.</string>
+    <string name="prg_tex_pool_lifetime">Vida útil segura al finalizar pools de texturas</string>
+    <string name="prg_tex_pool_lifetime_help">Suelta solo referencias del pool y sus hijos de mip al finalizar, manteniendo vivos los titulares activos de subida o replay. Se aplica al reiniciar.</string>
+    <string name="prg_bindless_desc_buf">Descriptores bindless en línea de tiempo GPU</string>
+    <string name="prg_bindless_desc_buf_help">Usa VK_EXT_descriptor_buffer con copias GPU en flujo para actualizar descriptores bindless. Incompatible con Descriptor sets generacionales. Usa caché PSO separada. Requiere reiniciar el juego.</string>
+    <string name="prg_pool_set_generations">Descriptor sets generacionales</string>
+    <string name="prg_pool_set_generations_help">Usa dos sets convencionales generacionales para evitar bloqueos vkQueueWaitIdle sin activar Descriptor Buffer global. Desactiva Descriptor Buffer global automáticamente. Requiere reiniciar el juego.</string>
+    <string name="prg_vrs">VRS selectivo (2×1)</string>
+    <string name="prg_vrs_help">Aplica Variable Rate Shading conservador 2×1 en pases seguros (Lit/Post y Bloom/SSR), preservando 1×1 en G-buffer, sombras, vectores de movimiento y HUD. Usa caché PSO separada. Requiere reiniciar el juego.</string>
+    <string name="prg_gsr2_clean_hdr">GSR2 Clean-HDR</string>
+    <string name="prg_gsr2_clean_hdr_help">Elimina destellos y sobreimpulsos HDR/YCoCg en movimiento conservando luces HDR válidas y desoclusión limpia. Aplica en vivo al usar GSR2 (sin reiniciar tras elegir GSR2).</string>
+    <string name="prg_gsr2_fused">GSR2 Fused Fast Path</string>
+    <string name="prg_gsr2_fused_help">Fusiona tonemap inverso FP32, sRGB y alfa bilineal en el pase de escalado GSR2, omitiendo RCAS y una barrera GPU. Requiere nitidez 0 (ajusta la nitidez a 0 al activarlo). Aplica en vivo al usar GSR2.</string>
+    <string name="prg_memu_wave64">Empaquetado MEMU dual-meshlet Wave64</string>
+    <string name="prg_memu_wave64_help">Empaqueta dos meshlets de 32 carriles en un workgroup de 64 carriles en GPUs con subgroups completos de 64, duplicando la utilización ALU con prueba estática de convergencia de barreras y fallback selectivo a Wave32. Se aplica al reiniciar.</string>
+</resources>

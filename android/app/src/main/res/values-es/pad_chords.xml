@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pad_chords">Combinaciones de dos botones</string>
+    <string name="pad_chord_connect">Conecta el mando que quieras configurar.</string>
+    <string name="pad_chord_choose_device">Elige un mando</string>
+    <string name="pad_chord_ambiguous_device">Android identifica estos mandos de la misma forma. Desconecta el otro mando con la misma identidad para editar este perfil.</string>
+    <string name="pad_chord_help">Pulsa los dos botones casi a la vez para usar la combinación. Cada botón conserva su función individual. Los cambios se aplican al reiniciar el juego.</string>
+    <string name="pad_chord_use_default">Usar perfil general</string>
+    <string name="pad_chord_edit_targets">Editar botones virtuales</string>
+    <string name="pad_chord_add">Añadir combinación</string>
+    <string name="pad_chord_press_first">Pulsa y suelta el primer botón digital de este mando.</string>
+    <string name="pad_chord_press_second">Pulsa y suelta otro botón digital de este mando.</string>
+    <string name="pad_chord_conflict">Elige dos botones distintos que estén libres en este perfil.</string>
+    <string name="pad_chord_choose_targets">Elige uno o dos botones virtuales</string>
+</resources>

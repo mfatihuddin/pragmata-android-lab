@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+#version 450
+// Use the same four bytes per render pixel as the DUET cut guard.
+// Pick near-surface motion in a one-pixel cross at reversed-depth edges.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D velocity;
+layout(binding=1) uniform sampler2D depth;
+layout(binding=2,rg16f) writeonly uniform image2D result;
+layout(push_constant) uniform Params { ivec2 size; vec2 scale; } pc;
+void main(){
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,pc.size))) return;
+    ivec2 best=p;
+    float z=texelFetch(depth,p,0).r;
+    float nearest=z+max(1e-6,abs(z)*0.02);
+    const ivec2 d[4]=ivec2[4](ivec2(0,1),ivec2(0,-1),ivec2(1,0),ivec2(-1,0));
+    for(int i=0;i<4;++i){
+        ivec2 q=clamp(p+d[i],ivec2(0),pc.size-1);
+        float v=texelFetch(depth,q,0).r;
+        if(v>nearest){best=q; nearest=v;}
+    }
+    vec2 mv=texelFetch(velocity,best,0).xy*pc.scale;
+    if(any(isnan(mv)) || any(greaterThan(abs(mv),vec2(pc.size)))) mv=vec2(0);
+    imageStore(result,p,vec4(mv,0,0));
+}

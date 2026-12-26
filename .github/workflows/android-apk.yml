@@ -51,12 +51,17 @@ jobs:
 
       - name: Install Android SDK, NDK, CMake and Ninja
         uses: android-actions/setup-android@v3
+        with:
+          # The legacy SDK package "tools" has been removed from Google's
+          # repository. Install platform-tools explicitly; NDK and CMake
+          # are pinned in the following step.
+          packages: platform-tools
 
       - name: Install native build tools
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y zsh ninja-build cmake clang lld llvm pkg-config             build-essential curl git unzip zip tar xz-utils
+          sudo apt-get install -y zsh ninja-build cmake clang lld llvm pkg-config build-essential curl git unzip zip tar xz-utils
 
       - name: Install pinned Android NDK and CMake
         shell: bash
@@ -122,7 +127,7 @@ jobs:
             echo "- Target: Android 13+ (API 33), arm64-v8a"
             echo "- Profile: `0400C76024710000`"
             echo "- FSR 4 NPU: disabled (clean public build)"
-            echo "- Release variant: lab/test build, debug-signed; not a production-signed release"
+            echo "- Release variant: lab/test build; signing configuration must be verified by Gradle"
             echo "- Game content is not included; provide your own legally obtained dump."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -150,7 +155,7 @@ jobs:
             - Debug APK: `Pragmata-Android-Lab-debug.apk`
             - Release APK: `Pragmata-Android-Lab-release.apk`
 
-            **Important:** the Release variant is a lab/test build signed with the Android debug key because no production keystore was supplied. It is not a production-signed release. No game files are included; use your own legally obtained game dump.
+            **Important:** this is a lab/test build. Signing configuration will be verified during the Gradle build. No game files are included; use your own legally obtained game dump.
           files: |
             release-assets/Pragmata-Android-Lab-debug.apk
             release-assets/Pragmata-Android-Lab-release.apk

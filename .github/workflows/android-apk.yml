@@ -112,12 +112,30 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
-          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
-          test -s "$DEBUG_APK"
-          test -s "$RELEASE_APK"
-          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify "$DEBUG_APK"
-          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify "$RELEASE_APK"
+          APK_ROOT="android/app/build/outputs/apk"
+          echo "APK files produced by Gradle:"
+          find "$APK_ROOT" -type f -name '*.apk' -print -exec ls -lh {} \; || true
+
+          mapfile -d '' -t DEBUG_APKS < <(find "$APK_ROOT/debug" -type f -name '*.apk' -print0 2>/dev/null | sort -z)
+          mapfile -d '' -t RELEASE_APKS < <(find "$APK_ROOT/release" -type f -name '*.apk' -print0 2>/dev/null | sort -z)
+
+          if [ "${#DEBUG_APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Debug APK under $APK_ROOT/debug; found ${#DEBUG_APKS[@]}"
+            exit 1
+          fi
+          if [ "${#RELEASE_APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one Release APK under $APK_ROOT/release; found ${#RELEASE_APKS[@]}"
+            exit 1
+          fi
+
+          DEBUG_APK="${DEBUG_APKS[0]}"
+          RELEASE_APK="${RELEASE_APKS[0]}"
+          test -s "$DEBUG_APK" || { echo "::error::Debug APK is empty: $DEBUG_APK"; exit 1; }
+          test -s "$RELEASE_APK" || { echo "::error::Release APK is empty: $RELEASE_APK"; exit 1; }
+
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$DEBUG_APK"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$RELEASE_APK"
           cp "$DEBUG_APK" release-assets/Pragmata-Android-Lab-debug.apk
           cp "$RELEASE_APK" release-assets/Pragmata-Android-Lab-release.apk
           sha256sum release-assets/*.apk | tee release-assets/SHA256SUMS.txt

@@ -23,10 +23,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      ANDROID_NDK_HOME: ${{ vars.ANDROID_NDK_HOME }}
       NX_VERSION: 0.1.0-lab.${{ github.run_number }}
       NX_VERSION_CODE: ${{ github.run_number }}
-      NX_PACK_WORK: ${{ runner.temp }}/nx-pack-work
+      NX_PACK_WORK: ${{ github.workspace }}/.nx-pack-work
 
     steps:
       - name: Checkout source

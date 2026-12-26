@@ -1,0 +1,158 @@
+name: Android APKs (PRAGMATA Lab)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "android/**"
+      - "dm/**"
+      - "scripts/**"
+      - ".github/workflows/android-apk.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pragmata-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ARM64 Android APKs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      ANDROID_NDK_HOME: ${{ vars.ANDROID_NDK_HOME }}
+      NX_VERSION: 0.1.0-lab.${{ github.run_number }}
+      NX_VERSION_CODE: ${{ github.run_number }}
+      NX_PACK_WORK: ${{ runner.temp }}/nx-pack-work
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Install Android SDK, NDK, CMake and Ninja
+        uses: android-actions/setup-android@v3
+
+      - name: Install native build tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh ninja-build cmake clang lld llvm pkg-config             build-essential curl git unzip zip tar xz-utils
+
+      - name: Install pinned Android NDK and CMake
+        shell: bash
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "ndk;28.2.13676358" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_PATH"
+          test -x "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+
+      - name: Build on-device packer native stage
+        shell: bash
+        run: |
+          zsh android/ondevice/build.sh "$NX_PACK_WORK"
+          test -s "$NX_PACK_WORK/stage/lib/libpython3.14.so"
+          test -s "$NX_PACK_WORK/stage/lib/libnxpack.so"
+          test -s "$NX_PACK_WORK/stage/lib/libdmsh_xlate.so"
+          test -s "$NX_PACK_WORK/stage/lib/libSPIRV-Tools-shared.so"
+          test -s "$NX_PACK_WORK/stage/lib/libzbicdec.so"
+          test -s "$NX_PACK_WORK/stage/lib/libcra.so"
+          test -s "$NX_PACK_WORK/stage/python/lib/python3.14/site-packages/capstone/__init__.py"
+          test -s "$NX_PACK_WORK/stage/python/lib/python3.14/site-packages/lz4/__init__.py"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug and Release APKs
+        shell: bash
+        working-directory: android/app
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace \
+            -PnxGames=0400C76024710000 \
+            -PnxPlay=false \
+            -PnxLive=false \
+            -PnxAppId=dev.bananative.android.pragmata.lab \
+            -PnxLabel="Banana Native PRAGMATA Lab" \
+            -PnxVersion="$NX_VERSION" \
+            -PnxVersionCode="$NX_VERSION_CODE" \
+            -PnxFsr4Npu=false \
+            -PnxPackStage="$NX_PACK_WORK/stage" \
+            assembleDebug assembleRelease
+
+      - name: Verify and stage APK outputs
+        id: apks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          DEBUG_APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -s "$DEBUG_APK"
+          test -s "$RELEASE_APK"
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify "$DEBUG_APK"
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify "$RELEASE_APK"
+          cp "$DEBUG_APK" release-assets/Pragmata-Android-Lab-debug.apk
+          cp "$RELEASE_APK" release-assets/Pragmata-Android-Lab-release.apk
+          sha256sum release-assets/*.apk | tee release-assets/SHA256SUMS.txt
+          {
+            echo "### PRAGMATA Android Lab APKs"
+            echo "- Debug APK: `Pragmata-Android-Lab-debug.apk`"
+            echo "- Release APK: `Pragmata-Android-Lab-release.apk`"
+            echo "- Target: Android 13+ (API 33), arm64-v8a"
+            echo "- Profile: `0400C76024710000`"
+            echo "- FSR 4 NPU: disabled (clean public build)"
+            echo "- Release variant: lab/test build, debug-signed; not a production-signed release"
+            echo "- Game content is not included; provide your own legally obtained dump."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pragmata-android-lab-apks
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub pre-release
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: lab-build-${{ github.run_number }}
+          name: PRAGMATA Android Lab build ${{ github.run_number }}
+          prerelease: true
+          make_latest: false
+          generate_release_notes: true
+          body: |
+            Automated Android 13+ ARM64 lab build for PRAGMATA profile `0400C76024710000`.
+
+            **Assets**
+            - Debug APK: `Pragmata-Android-Lab-debug.apk`
+            - Release APK: `Pragmata-Android-Lab-release.apk`
+
+            **Important:** the Release variant is a lab/test build signed with the Android debug key because no production keystore was supplied. It is not a production-signed release. No game files are included; use your own legally obtained game dump.
+          files: |
+            release-assets/Pragmata-Android-Lab-debug.apk
+            release-assets/Pragmata-Android-Lab-release.apk
+            release-assets/SHA256SUMS.txt

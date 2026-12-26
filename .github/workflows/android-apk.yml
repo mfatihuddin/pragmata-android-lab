@@ -66,7 +66,8 @@ jobs:
       - name: Install pinned Android NDK and CMake
         shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null
+          # setup-android already accepts SDK licenses; avoid a yes|sdkmanager
+          # pipeline here because pipefail turns sdkmanager closing stdin into failure.
           sdkmanager "ndk;28.2.13676358" "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_PATH"
